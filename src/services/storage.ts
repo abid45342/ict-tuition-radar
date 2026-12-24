@@ -61,7 +61,7 @@ export function loadSettings(): AppSettings {
         ? ''
         : DEFAULT_SETTINGS.feedUrl,
     syncEnabled: Boolean(saved.syncEnabled),
-    intervalMinutes: [15, 30, 60, 180].includes(interval) ? interval : 30,
+    intervalMinutes: [1, 15, 30, 60, 180].includes(interval) ? interval : 30,
     privateReminderEnabled: Boolean(saved.privateReminderEnabled),
     privateReminderHours: [3, 4, 6].includes(reminderHours) ? reminderHours : 4,
     customKeywords:

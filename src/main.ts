@@ -87,6 +87,7 @@ const state: AppState = {
 };
 
 let toastTimer: number | undefined;
+let foregroundSyncTimer: number | undefined;
 const appRoot = document.getElementById('app')!;
 
 function escapeHtml(input: string): string {
@@ -166,7 +167,26 @@ async function refreshSyncStatus(): Promise<void> {
   }
 }
 
+function manageForegroundSyncTimer(): void {
+  if (foregroundSyncTimer !== undefined) {
+    window.clearInterval(foregroundSyncTimer);
+    foregroundSyncTimer = undefined;
+  }
+  if (
+    state.settings.syncEnabled &&
+    state.settings.intervalMinutes === 1 &&
+    Boolean(state.settings.feedUrl)
+  ) {
+    foregroundSyncTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && !state.loadingFeed) {
+        void loadLiveFeed(true);
+      }
+    }, 60_000);
+  }
+}
+
 async function pushNativeConfig(): Promise<void> {
+  manageForegroundSyncTimer();
   await nativeBridge.configureSync({
     feedUrl: state.settings.feedUrl,
     enabled: state.settings.syncEnabled,
@@ -187,10 +207,18 @@ async function loadLiveFeed(silent = false): Promise<void> {
   state.feedError = '';
   render();
   try {
+    const prevUpdatedAt = state.feed?.updatedAt ?? '';
+    const prevIds = new Set((state.feed?.posts ?? []).map((p) => p.id));
     const feed = await fetchFeed(state.settings.feedUrl);
+    const hasNewPosts =
+      prevUpdatedAt !== '' &&
+      (feed.updatedAt !== prevUpdatedAt || feed.posts.some((p) => !prevIds.has(p.id)));
     state.feed = feed;
     state.usingDemo = false;
     saveCachedFeed(feed);
+    if (hasNewPosts && state.settings.syncEnabled && isNativeAndroid()) {
+      void nativeBridge.syncNow();
+    }
     await refreshSyncStatus();
     if (!silent) showToast(`ফিড আপডেট হয়েছে — মোট ${feed.posts.length}টি পোস্ট।`);
   } catch (err) {
@@ -968,11 +996,21 @@ function renderSettingsTab(): string {
       <div class="field" style="margin-top:6px;">
         <label for="sync-interval">চেক করার বিরতি</label>
         <select id="sync-interval" class="select">
+          <option value="1" ${s.intervalMinutes === 1 ? 'selected' : ''}>প্রতি ১ মিনিটে (ডেমো / অ্যাপ খোলা থাকলে)</option>
           <option value="15" ${s.intervalMinutes === 15 ? 'selected' : ''}>প্রতি ১৫ মিনিটে</option>
           <option value="30" ${s.intervalMinutes === 30 ? 'selected' : ''}>প্রতি ৩০ মিনিটে (প্রস্তাবিত)</option>
           <option value="60" ${s.intervalMinutes === 60 ? 'selected' : ''}>প্রতি ১ ঘণ্টায়</option>
           <option value="180" ${s.intervalMinutes === 180 ? 'selected' : ''}>প্রতি ৩ ঘণ্টায়</option>
         </select>
+        ${
+          s.intervalMinutes === 1
+            ? `<span class="field-hint" style="color:#fcd34d;">
+                 ℹ️ ১ মিনিট ডেমো মোড: অ্যাপ খোলা থাকলে প্রতি ৬০ সেকেন্ডে feed.json চেক হবে।
+                 অ্যাপ বন্ধ থাকলে Android-এর সীমা অনুযায়ী প্রতি ১৫ মিনিটে ব্যাকগ্রাউন্ডে চেক হবে।
+                 (GitHub Actions দিনে ৬ বার ফেসবুক স্ক্যান করে—নতুন পোস্ট তখনই feed.json-এ যোগ হয়।)
+               </span>`
+            : ''
+        }
       </div>
 
       <div class="divider"></div>
@@ -1423,7 +1461,15 @@ function bindEvents(): void {
       state.settings.intervalMinutes = Number(syncInterval.value) || 30;
       saveSettings(state.settings);
       await pushNativeConfig();
-      showToast(`চেক বিরতি ${state.settings.intervalMinutes} মিনিট সেট করা হয়েছে।`);
+      showToast(
+        state.settings.intervalMinutes === 1
+          ? 'ডেমো মোড: অ্যাপ খোলা থাকলে প্রতি ১ মিনিটে চেক হবে (বন্ধ থাকলে ১৫ মিনিটে)।'
+          : `চেক বিরতি ${state.settings.intervalMinutes} মিনিট সেট করা হয়েছে।`
+      );
+      render();
+      if (state.settings.syncEnabled && state.settings.intervalMinutes === 1 && state.settings.feedUrl) {
+        void loadLiveFeed(true);
+      }
     });
   }
 
@@ -1490,6 +1536,7 @@ async function bootstrap(): Promise<void> {
   if (state.settings.feedUrl) {
     await loadLiveFeed(true);
   }
+  manageForegroundSyncTimer();
   void checkAppUpdate(true);
 }
 
