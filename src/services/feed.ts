@@ -33,21 +33,25 @@ export function validateFeedResponse(data: unknown): FeedResponse {
     .map(normalizePost)
     .filter((p): p is TuitionPost => p !== null);
 
-  const defaultPrivateGroups = Array.isArray(obj.defaultPrivateGroups)
-    ? obj.defaultPrivateGroups
-        .filter(
+  const parseGroupList = (raw: unknown): { name: string; url: string }[] | undefined =>
+    Array.isArray(raw)
+      ? raw.filter(
           (g): g is { name: string; url: string } =>
             Boolean(g) &&
             typeof g === 'object' &&
             typeof (g as Record<string, unknown>).name === 'string' &&
             typeof (g as Record<string, unknown>).url === 'string'
         )
-    : undefined;
+      : undefined;
+
+  const defaultPublicGroups = parseGroupList(obj.defaultPublicGroups);
+  const defaultPrivateGroups = parseGroupList(obj.defaultPrivateGroups);
 
   return {
     updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : '',
     totalPosts: typeof obj.totalPosts === 'number' ? obj.totalPosts : posts.length,
     posts,
+    defaultPublicGroups,
     defaultPrivateGroups,
   };
 }

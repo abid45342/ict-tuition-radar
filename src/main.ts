@@ -2,17 +2,20 @@ import './styles.css';
 import { fetchDemoFeed, fetchFeed } from './services/feed';
 import { isNativeAndroid, nativeBridge } from './services/nativeBridge';
 import {
+  buildBundledDefaultGroups,
   buildFacebookGroupRecentUrl,
   buildFacebookGroupSearchUrl,
   buildFacebookGroupUrl,
   extractFacebookGroupSlug,
   loadCachedFeed,
+  loadGroupChangeLog,
   loadIdSet,
-  loadPrivateGroups,
+  loadManagedGroups,
   loadSettings,
   saveCachedFeed,
+  saveGroupChangeLog,
   saveIdSet,
-  savePrivateGroups,
+  saveManagedGroups,
   saveSettings,
 } from './services/storage';
 import type {
@@ -20,17 +23,26 @@ import type {
   AppTab,
   FeedFilter,
   FeedResponse,
+  GroupChangeEvent,
+  GroupFilter,
+  GroupPrivacy,
+  ManagedGroup,
   NativeSyncStatus,
-  PrivateGroup,
   TuitionPost,
 } from './types';
 
 interface AppState {
   tab: AppTab;
   filter: FeedFilter;
+  groupFilter: GroupFilter;
+  groupSearchQuery: string;
+  newGroupPrivacy: GroupPrivacy;
   settings: AppSettings;
   feed: FeedResponse | null;
-  privateGroups: PrivateGroup[];
+  groups: ManagedGroup[];
+  groupChangeLog: GroupChangeEvent[];
+  lastGroupChange: GroupChangeEvent | null;
+  lastRemovedGroup: ManagedGroup | null;
   readIds: Set<string>;
   bookmarkedIds: Set<string>;
   syncStatus: NativeSyncStatus | null;
@@ -43,9 +55,15 @@ interface AppState {
 const state: AppState = {
   tab: 'feed',
   filter: 'all',
+  groupFilter: 'all',
+  groupSearchQuery: '',
+  newGroupPrivacy: 'public',
   settings: loadSettings(),
   feed: loadCachedFeed(),
-  privateGroups: loadPrivateGroups(),
+  groups: loadManagedGroups(),
+  groupChangeLog: loadGroupChangeLog(),
+  lastGroupChange: null,
+  lastRemovedGroup: null,
   readIds: loadIdSet('read'),
   bookmarkedIds: loadIdSet('bookmarked'),
   syncStatus: null,
@@ -142,7 +160,7 @@ async function pushNativeConfig(): Promise<void> {
     intervalMinutes: state.settings.intervalMinutes,
     privateReminderEnabled: state.settings.privateReminderEnabled,
     privateReminderHours: state.settings.privateReminderHours,
-    privateGroupCount: state.privateGroups.length,
+    privateGroupCount: state.groups.length,
   });
   await refreshSyncStatus();
 }
@@ -232,79 +250,235 @@ async function openPostOnFacebook(post: TuitionPost): Promise<void> {
   render();
 }
 
-function addPrivateGroup(name: string, rawUrl: string): boolean {
-  const cleanName = name.trim();
+function recordGroupChange(
+  action: 'added' | 'removed',
+  group: Pick<ManagedGroup, 'name' | 'url' | 'slug' | 'privacy'>
+): GroupChangeEvent {
+  const event: GroupChangeEvent = {
+    id: `evt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    action,
+    groupName: group.name,
+    groupUrl: group.url,
+    slug: group.slug,
+    privacy: group.privacy,
+    timestamp: new Date().toISOString(),
+  };
+  state.lastGroupChange = event;
+  state.groupChangeLog = [event, ...state.groupChangeLog].slice(0, 25);
+  saveGroupChangeLog(state.groupChangeLog);
+  return event;
+}
+
+function addGroup(name: string, rawUrl: string, privacy: GroupPrivacy): boolean {
   const slug = extractFacebookGroupSlug(rawUrl);
-  if (!cleanName) {
-    showToast('গ্রুপের একটি নাম লিখুন।');
-    return false;
-  }
   if (!slug) {
-    showToast('সঠিক Facebook Group লিংক বা Group ID দিন (যেমন facebook.com/groups/...)');
+    showToast('সঠিক Facebook Group লিংক অথবা Group ID দিন (যেমন facebook.com/groups/...)');
     return false;
   }
-  const exists = state.privateGroups.some(
-    (g) => g.slug.toLowerCase() === slug.toLowerCase()
-  );
-  if (exists) {
-    showToast('এই গ্রুপটি আগে থেকেই যুক্ত করা আছে।');
+  const existing = state.groups.find((g) => g.slug.toLowerCase() === slug.toLowerCase());
+  if (existing) {
+    showToast(`এই গ্রুপটি আগে থেকেই যুক্ত আছে: "${existing.name}"`);
     return false;
   }
-  const newGroup: PrivateGroup = {
-    id: `pg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+  const cleanName = name.trim() || `Facebook Group (${slug})`;
+  const url = buildFacebookGroupUrl(slug);
+  const newGroup: ManagedGroup = {
+    id: `grp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     name: cleanName,
     slug,
-    url: buildFacebookGroupUrl(slug),
+    url,
+    privacy,
+    addedAt: new Date().toISOString(),
+    isDefault: false,
   };
-  state.privateGroups.unshift(newGroup);
-  savePrivateGroups(state.privateGroups);
+  state.groups.unshift(newGroup);
+  state.lastRemovedGroup = null;
+  saveManagedGroups(state.groups);
+  recordGroupChange('added', newGroup);
   void pushNativeConfig();
-  showToast(`"${cleanName}" প্রাইভেট গ্রুপ লিস্টে যুক্ত হয়েছে।`);
+  showToast(`✅ নতুন গ্রুপ যুক্ত হয়েছে: "${cleanName}" (${url})`);
   render();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
   return true;
 }
 
-function deletePrivateGroup(id: string): void {
-  state.privateGroups = state.privateGroups.filter((g) => g.id !== id);
-  savePrivateGroups(state.privateGroups);
+function removeGroup(id: string): void {
+  const target = state.groups.find((g) => g.id === id);
+  if (!target) return;
+  state.groups = state.groups.filter((g) => g.id !== id);
+  state.lastRemovedGroup = target;
+  saveManagedGroups(state.groups);
+  recordGroupChange('removed', target);
   void pushNativeConfig();
-  showToast('গ্রুপটি মুছে ফেলা হয়েছে।');
+  showToast(`🗑️ গ্রুপ রিমুভ হয়েছে: "${target.name}" (${target.url})`);
   render();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
-function importDefaultPrivateGroups(): void {
-  const defaults = state.feed?.defaultPrivateGroups ?? [];
-  if (!defaults.length) {
-    showToast('ফিডে কোনো ডিফল্ট প্রাইভেট গ্রুপ পাওয়া যায়নি।');
+function undoLastRemove(): void {
+  const target = state.lastRemovedGroup;
+  if (!target) return;
+  const exists = state.groups.some((g) => g.slug.toLowerCase() === target.slug.toLowerCase());
+  if (exists) {
+    state.lastRemovedGroup = null;
+    showToast('এই গ্রুপটি আগে থেকেই তালিকায় আছে।');
+    render();
     return;
   }
-  let added = 0;
-  for (const item of defaults) {
-    const slug = extractFacebookGroupSlug(item.url);
-    if (!slug) continue;
-    if (state.privateGroups.some((g) => g.slug.toLowerCase() === slug.toLowerCase())) {
-      continue;
-    }
-    state.privateGroups.push({
-      id: `pg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      name: item.name,
-      slug,
-      url: buildFacebookGroupUrl(slug),
-    });
-    added++;
-  }
-  savePrivateGroups(state.privateGroups);
+  state.groups.unshift(target);
+  state.lastRemovedGroup = null;
+  saveManagedGroups(state.groups);
+  recordGroupChange('added', target);
   void pushNativeConfig();
-  showToast(
-    added > 0
-      ? `${added}টি প্রাইভেট গ্রুপ ইমপোর্ট হয়েছে।`
-      : 'সব ডিফল্ট গ্রুপ আগে থেকেই যুক্ত আছে।'
-  );
+  showToast(`↩️ ফিরিয়ে আনা হয়েছে: "${target.name}" (${target.url})`);
   render();
 }
 
-async function openPrivateGroupAction(
-  group: PrivateGroup,
+function getNewFeedDefaultGroups(): { name: string; url: string; privacy: GroupPrivacy }[] {
+  const existingSlugs = new Set(state.groups.map((g) => g.slug.toLowerCase()));
+  const out: { name: string; url: string; privacy: GroupPrivacy }[] = [];
+  const collect = (
+    list: { name: string; url: string }[] | undefined,
+    privacy: GroupPrivacy
+  ): void => {
+    for (const item of list ?? []) {
+      const slug = extractFacebookGroupSlug(item.url);
+      if (!slug) continue;
+      const key = slug.toLowerCase();
+      if (existingSlugs.has(key)) continue;
+      existingSlugs.add(key);
+      out.push({ name: item.name, url: buildFacebookGroupUrl(slug), privacy });
+    }
+  };
+  collect(state.feed?.defaultPublicGroups, 'public');
+  collect(state.feed?.defaultPrivateGroups, 'private');
+  return out;
+}
+
+function syncDefaultGroupsFromFeed(): void {
+  const additions = getNewFeedDefaultGroups();
+  if (!additions.length) {
+    showToast('ফিডের সব ডিফল্ট গ্রুপ আগে থেকেই যুক্ত আছে।');
+    return;
+  }
+  let lastAdded: ManagedGroup | null = null;
+  for (const item of additions) {
+    const slug = extractFacebookGroupSlug(item.url);
+    if (!slug) continue;
+    const grp: ManagedGroup = {
+      id: `feed-${item.privacy}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: item.name,
+      slug,
+      url: item.url,
+      privacy: item.privacy,
+      addedAt: new Date().toISOString(),
+      isDefault: true,
+    };
+    state.groups.unshift(grp);
+    lastAdded = grp;
+  }
+  saveManagedGroups(state.groups);
+  if (lastAdded) {
+    recordGroupChange('added', {
+      name:
+        additions.length === 1
+          ? lastAdded.name
+          : `${additions.length}টি গ্রুপ (ফিড থেকে সিঙ্ক)`,
+      url: lastAdded.url,
+      slug: lastAdded.slug,
+      privacy: lastAdded.privacy,
+    });
+  }
+  void pushNativeConfig();
+  showToast(`✅ ফিড থেকে ${additions.length}টি নতুন গ্রুপ যুক্ত হয়েছে।`);
+  render();
+}
+
+function restoreBundledDefaultGroups(): void {
+  const defaults = buildBundledDefaultGroups();
+  const existingSlugs = new Set(state.groups.map((g) => g.slug.toLowerCase()));
+  const missing = defaults.filter((g) => !existingSlugs.has(g.slug.toLowerCase()));
+  if (!missing.length) {
+    showToast(`সব ${defaults.length}টি ডিফল্ট গ্রুপ আগে থেকেই যুক্ত আছে।`);
+    return;
+  }
+  state.groups = [...state.groups, ...missing];
+  state.lastRemovedGroup = null;
+  saveManagedGroups(state.groups);
+  recordGroupChange('added', {
+    name:
+      missing.length === 1
+        ? missing[0].name
+        : `${missing.length}টি ডিফল্ট টিউশন গ্রুপ রিস্টোর`,
+    url: missing[0].url,
+    slug: missing[0].slug,
+    privacy: missing[0].privacy,
+  });
+  void pushNativeConfig();
+  showToast(`✅ ${missing.length}টি ডিফল্ট গ্রুপ ফিরিয়ে আনা হয়েছে।`);
+  render();
+}
+
+async function copyPublicGroupsJson(): Promise<void> {
+  const payload = {
+    public_groups: state.groups
+      .filter((g) => g.privacy === 'public')
+      .map((g) => ({
+        name: g.name,
+        url: g.url,
+        tuition_only_group: true,
+        enabled: true,
+      })),
+    private_groups: state.groups
+      .filter((g) => g.privacy === 'private')
+      .map((g) => ({
+        name: g.name,
+        url: g.url,
+      })),
+  };
+  const jsonText = JSON.stringify(payload, null, 2);
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(jsonText);
+      showToast('✅ বর্তমান গ্রুপ লিস্ট (JSON) কপি হয়েছে!');
+      return;
+    }
+  } catch {
+    // Fallback below
+  }
+  const ta = document.createElement('textarea');
+  ta.value = jsonText;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    document.execCommand('copy');
+    showToast('✅ বর্তমান গ্রুপ লিস্ট (JSON) কপি হয়েছে!');
+  } catch {
+    showToast('কপি করা যায়নি।');
+  } finally {
+    document.body.removeChild(ta);
+  }
+}
+
+function getFilteredGroups(): ManagedGroup[] {
+  const q = state.groupSearchQuery.trim().toLowerCase();
+  return state.groups.filter((g) => {
+    if (state.groupFilter !== 'all' && g.privacy !== state.groupFilter) {
+      return false;
+    }
+    if (!q) return true;
+    return (
+      g.name.toLowerCase().includes(q) ||
+      g.url.toLowerCase().includes(q) ||
+      g.slug.toLowerCase().includes(q)
+    );
+  });
+}
+
+async function openGroupAction(
+  group: ManagedGroup,
   mode: 'ict' | 'bn' | 'recent' | 'custom',
   customQuery = ''
 ): Promise<void> {
@@ -322,7 +496,7 @@ async function openPrivateGroupAction(
     targetUrl = buildFacebookGroupSearchUrl(group.slug, q);
   }
   group.lastCheckedAt = new Date().toISOString();
-  savePrivateGroups(state.privateGroups);
+  saveManagedGroups(state.groups);
   await nativeBridge.openExternalUrl(targetUrl);
   render();
 }
@@ -366,9 +540,9 @@ function renderFeedTab(): string {
         <div class="stat-value accent">${unreadCount}</div>
         <div class="stat-label">নতুন (অপঠিত)</div>
       </div>
-      <div class="stat-box">
-        <div class="stat-value success">${state.privateGroups.length}</div>
-        <div class="stat-label">প্রাইভেট গ্রুপ</div>
+      <div class="stat-box clickable" data-action="go-groups" role="button" tabindex="0">
+        <div class="stat-value success">${state.groups.length}</div>
+        <div class="stat-label">যুক্ত গ্রুপ</div>
       </div>
     </div>
   `;
@@ -458,84 +632,223 @@ function renderFeedTab(): string {
   return `${onboardingHtml}${errorHtml}${statsHtml}${toolbarHtml}${listHtml}${updatedNote}`;
 }
 
+function renderGroupCardsHtml(): string {
+  const visible = getFilteredGroups();
+  if (visible.length === 0) {
+    return `
+      <div class="card empty-state">
+        <div class="emoji">🔍</div>
+        <h3>${
+          state.groups.length === 0
+            ? 'কোনো গ্রুপ যুক্ত করা নেই'
+            : 'খোঁজা বা ফিল্টার অনুযায়ী কোনো গ্রুপ পাওয়া যায়নি'
+        }</h3>
+        <p>${
+          state.groups.length === 0
+            ? 'উপর থেকে নতুন গ্রুপ যুক্ত করুন অথবা "ডিফল্ট রিস্টোর" বাটনে চাপ দিন।'
+            : 'অন্য নাম/লিংক দিয়ে খুঁজুন অথবা "সবগুলো" ফিল্টারে চাপ দিন।'
+        }</p>
+      </div>
+    `;
+  }
+
+  return visible
+    .map((g) => {
+      const privacyBadge =
+        g.privacy === 'public'
+          ? '<span class="privacy-badge public">পাবলিক</span>'
+          : '<span class="privacy-badge private">প্রাইভেট</span>';
+      return `
+        <div class="group-card">
+          <div class="group-top">
+            <div class="group-meta" style="min-width:0; flex:1;">
+              <div class="group-title-row">
+                <h3>${escapeHtml(g.name)}</h3>
+                ${privacyBadge}
+              </div>
+              <div class="group-url-line">${escapeHtml(g.url)}</div>
+              <p>ID/Slug: ${escapeHtml(g.slug)} • ${
+                g.lastCheckedAt
+                  ? `সর্বশেষ দেখা: ${escapeHtml(formatRelativeBn(g.lastCheckedAt))}`
+                  : 'এখনো দেখা হয়নি'
+              }</p>
+            </div>
+            <button class="btn btn-danger btn-sm" data-del-group="${escapeHtml(g.id)}">
+              রিমুভ করুন
+            </button>
+          </div>
+          <div class="quick-grid">
+            <button class="btn btn-primary btn-sm" data-pg-action="ict" data-pg-id="${escapeHtml(g.id)}">
+              ICT খুঁজুন
+            </button>
+            <button class="btn btn-success btn-sm" data-pg-action="bn" data-pg-id="${escapeHtml(g.id)}">
+              আইসিটি খুঁজুন
+            </button>
+            <button class="btn btn-secondary btn-sm" data-pg-action="recent" data-pg-id="${escapeHtml(g.id)}">
+              সর্বশেষ পোস্ট
+            </button>
+          </div>
+          <form class="quick-custom" data-pg-custom-form="${escapeHtml(g.id)}">
+            <input class="input" type="text" placeholder="অন্য শব্দ খুঁজুন (যেমন HTML,hsc)..." />
+            <button class="btn btn-secondary btn-sm" type="submit">খুঁজুন</button>
+          </form>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+function renderChangeBannerHtml(): string {
+  const evt = state.lastGroupChange;
+  if (!evt) return '';
+  const isAdded = evt.action === 'added';
+  const privacyLabel = evt.privacy === 'public' ? 'পাবলিক' : 'প্রাইভেট';
+  const canUndo = !isAdded && state.lastRemovedGroup !== null;
+  return `
+    <div class="change-banner ${isAdded ? 'added' : 'removed'}" role="status" aria-live="polite">
+      <div class="change-banner-head">
+        <div class="change-banner-title">
+          ${isAdded ? '✅ নতুন গ্রুপ যুক্ত হয়েছে' : '🗑️ গ্রুপ রিমুভ করা হয়েছে'}
+        </div>
+        <button class="dismiss-btn" data-action="dismiss-change-banner" aria-label="বন্ধ করুন">✕</button>
+      </div>
+      <div class="change-banner-name">
+        <span>${escapeHtml(evt.groupName)}</span>
+        <span class="privacy-badge ${evt.privacy}">${privacyLabel}</span>
+      </div>
+      <div class="change-banner-link">${escapeHtml(evt.groupUrl)}</div>
+      <div class="change-banner-foot">
+        <span class="change-banner-time">সময়: ${escapeHtml(formatTimestamp(evt.timestamp))}</span>
+        ${
+          canUndo
+            ? `<button class="btn btn-secondary btn-sm" data-action="undo-remove">↩️ ফিরিয়ে আনুন (Undo)</button>`
+            : ''
+        }
+      </div>
+    </div>
+  `;
+}
+
+function renderChangeLogHtml(): string {
+  if (state.groupChangeLog.length === 0) return '';
+  const recent = state.groupChangeLog.slice(0, 10);
+  return `
+    <details class="card change-log-card" open>
+      <summary>
+        <span>🕒 সাম্প্রতিক পরিবর্তন (${state.groupChangeLog.length})</span>
+        <button class="text-btn danger" type="button" data-action="clear-group-log">লগ মুছুন</button>
+      </summary>
+      <div class="change-log-list">
+        ${recent
+          .map((evt) => {
+            const isAdded = evt.action === 'added';
+            const privacyLabel = evt.privacy === 'public' ? 'পাবলিক' : 'প্রাইভেট';
+            return `
+              <div class="change-log-item">
+                <div class="change-log-item-top">
+                  <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                    <span class="change-pill ${isAdded ? 'added' : 'removed'}">
+                      ${isAdded ? '➕ যুক্ত' : '➖ রিমুভ'}
+                    </span>
+                    <span class="privacy-badge ${evt.privacy}">${privacyLabel}</span>
+                  </div>
+                  <span class="change-banner-time">${escapeHtml(formatRelativeBn(evt.timestamp))}</span>
+                </div>
+                <div class="change-log-name">${escapeHtml(evt.groupName)}</div>
+                <div class="change-log-url">${escapeHtml(evt.groupUrl)}</div>
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+    </details>
+  `;
+}
+
 function renderPrivateTab(): string {
-  const defaultGroups = state.feed?.defaultPrivateGroups ?? [];
-  const importBtn =
-    defaultGroups.length > 0
-      ? `<button class="btn btn-secondary btn-sm" data-action="import-defaults">
-           ফিড থেকে ${defaultGroups.length}টি গ্রুপ ইমপোর্ট করুন
-         </button>`
-      : '';
+  const pubCount = state.groups.filter((g) => g.privacy === 'public').length;
+  const privCount = state.groups.filter((g) => g.privacy === 'private').length;
+  const newFromFeed = getNewFeedDefaultGroups().length;
+  const bundledCount = buildBundledDefaultGroups().length;
 
   const formHtml = `
     <div class="card">
-      <h2 class="card-title">🔒 প্রাইভেট গ্রুপ যুক্ত করুন (০% ব্যান রিস্ক)</h2>
+      <h2 class="card-title">➕ নতুন গ্রুপ যুক্ত করুন (পাবলিক / প্রাইভেট)</h2>
       <p class="card-sub">
-        কোনো ফেসবুক পাসওয়ার্ড বা কুকি এখানে দিতে হয় না। নিচের বাটনে ট্যাপ করলে সরাসরি আপনার ফোনের
-        ফেসবুক অ্যাপে ওই গ্রুপের <strong>ICT / আইসিটি</strong> সার্চ রেজাল্ট খুলে যাবে।
+        কোনো ফেসবুক পাসওয়ার্ড বা কুকি লাগে না। নতুন গ্রুপ যুক্ত বা রিমুভ করলে সাথে সাথে উপরে গ্রুপের নাম ও
+        লিংকসহ কনফার্মেশন দেখাবে।
       </p>
       <form id="add-group-form" class="form-stack">
         <div class="field">
-          <label for="pg-name">গ্রুপের নাম</label>
-          <input id="pg-name" class="input" type="text" placeholder="যেমন: Dhaka HSC Tuition Private" required />
+          <label for="pg-name">গ্রুপের নাম (ঐচ্ছিক)</label>
+          <input id="pg-name" class="input" type="text" placeholder="যেমন: Khilgaon HSC ICT Tuition" />
         </div>
         <div class="field">
           <label for="pg-url">Facebook Group লিংক অথবা Group ID</label>
           <input id="pg-url" class="input" type="text" placeholder="https://www.facebook.com/groups/..." required />
         </div>
+        <div class="field">
+          <label>গ্রুপের ধরন</label>
+          <div class="privacy-selector">
+            <label class="privacy-option ${state.newGroupPrivacy === 'public' ? 'active-public' : ''}" data-privacy-opt="public">
+              <input type="radio" name="pg-privacy" value="public" ${state.newGroupPrivacy === 'public' ? 'checked' : ''} />
+              🌐 পাবলিক (Public)
+            </label>
+            <label class="privacy-option ${state.newGroupPrivacy === 'private' ? 'active-private' : ''}" data-privacy-opt="private">
+              <input type="radio" name="pg-privacy" value="private" ${state.newGroupPrivacy === 'private' ? 'checked' : ''} />
+              🔒 প্রাইভেট (Private)
+            </label>
+          </div>
+        </div>
         <div class="btn-row">
-          <button type="submit" class="btn btn-primary btn-block">+ গ্রুপ যুক্ত করুন</button>
+          <button type="submit" class="btn btn-primary btn-block">+ নতুন গ্রুপ যুক্ত করুন</button>
         </div>
       </form>
-      ${importBtn ? `<div style="margin-top:10px;">${importBtn}</div>` : ''}
+      <div class="group-secondary-actions">
+        ${
+          newFromFeed > 0
+            ? `<button class="btn btn-success btn-sm" data-action="import-defaults">
+                 ফিড থেকে ${newFromFeed}টি সিঙ্ক
+               </button>`
+            : ''
+        }
+        <button class="btn btn-secondary btn-sm" data-action="restore-defaults">
+          ${bundledCount}টি ডিফল্ট রিস্টোর
+        </button>
+        <button class="btn btn-secondary btn-sm" data-action="copy-groups-json">
+          groups.json কপি
+        </button>
+      </div>
     </div>
   `;
 
-  const groupsHtml =
-    state.privateGroups.length === 0
-      ? `
-        <div class="card empty-state">
-          <div class="emoji">🔐</div>
-          <h3>এখনো কোনো প্রাইভেট গ্রুপ যুক্ত করা হয়নি</h3>
-          <p>আপনার জয়েন করা প্রাইভেট টিউশন গ্রুপের লিংক উপরে পেস্ট করলেই ১-ট্যাপ সার্চ বাটন তৈরি হয়ে যাবে।</p>
-        </div>
-      `
-      : state.privateGroups
-          .map(
-            (g) => `
-          <div class="group-card">
-            <div class="group-top">
-              <div class="group-meta">
-                <h3>${escapeHtml(g.name)}</h3>
-                <p>ID/Slug: ${escapeHtml(g.slug)} • ${
-                  g.lastCheckedAt
-                    ? `সর্বশেষ দেখা: ${escapeHtml(formatRelativeBn(g.lastCheckedAt))}`
-                    : 'এখনো দেখা হয়নি'
-                }</p>
-              </div>
-              <button class="text-btn danger" data-del-group="${escapeHtml(g.id)}">মুছুন</button>
-            </div>
-            <div class="quick-grid">
-              <button class="btn btn-primary btn-sm" data-pg-action="ict" data-pg-id="${escapeHtml(g.id)}">
-                ICT খুঁজুন
-              </button>
-              <button class="btn btn-success btn-sm" data-pg-action="bn" data-pg-id="${escapeHtml(g.id)}">
-                আইসিটি খুঁজুন
-              </button>
-              <button class="btn btn-secondary btn-sm" data-pg-action="recent" data-pg-id="${escapeHtml(g.id)}">
-                সর্বশেষ পোস্ট
-              </button>
-            </div>
-            <form class="quick-custom" data-pg-custom-form="${escapeHtml(g.id)}">
-              <input class="input" type="text" placeholder="অন্য শব্দ খুঁজুন (যেমন HTML,hsc)..." />
-              <button class="btn btn-secondary btn-sm" type="submit">খুঁজুন</button>
-            </form>
-          </div>
-        `
-          )
-          .join('');
+  const filterHtml = `
+    <div class="card search-bar-box">
+      <div class="chip-group">
+        <button class="chip ${state.groupFilter === 'all' ? 'active' : ''}" data-group-filter="all">
+          সবগুলো (${state.groups.length})
+        </button>
+        <button class="chip ${state.groupFilter === 'public' ? 'active' : ''}" data-group-filter="public">
+          পাবলিক (${pubCount})
+        </button>
+        <button class="chip ${state.groupFilter === 'private' ? 'active' : ''}" data-group-filter="private">
+          প্রাইভেট (${privCount})
+        </button>
+      </div>
+      <input
+        id="group-search-input"
+        class="input"
+        type="search"
+        placeholder="গ্রুপের নাম বা লিংক দিয়ে খুঁজুন..."
+        value="${escapeHtml(state.groupSearchQuery)}"
+      />
+    </div>
+  `;
 
-  return `${formHtml}${groupsHtml}`;
+  const changeBanner = renderChangeBannerHtml();
+  const changeLog = renderChangeLogHtml();
+
+  return `${changeBanner}${formHtml}${changeLog}${filterHtml}<div id="groups-list-container" class="groups-list">${renderGroupCardsHtml()}</div>`;
 }
 
 function renderSettingsTab(): string {
@@ -705,8 +1018,8 @@ function render(): void {
             ${unread > 0 ? `<span class="nav-badge">${unread > 99 ? '99+' : unread}</span>` : ''}
           </button>
           <button class="nav-item ${state.tab === 'private' ? 'active' : ''}" data-tab="private">
-            <span class="nav-icon">🔒</span>
-            <span>প্রাইভেট গ্রুপ</span>
+            <span class="nav-icon">👥</span>
+            <span>গ্রুপ সমূহ (${state.groups.length})</span>
           </button>
           <button class="nav-item ${state.tab === 'settings' ? 'active' : ''}" data-tab="settings">
             <span class="nav-icon">⚙️</span>
@@ -720,6 +1033,39 @@ function render(): void {
   `;
 
   bindEvents();
+}
+
+function bindGroupCardEvents(root: ParentNode): void {
+  // Remove group
+  root.querySelectorAll<HTMLButtonElement>('[data-del-group]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.delGroup;
+      if (id) removeGroup(id);
+    });
+  });
+
+  // Group quick buttons
+  root.querySelectorAll<HTMLButtonElement>('[data-pg-action]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.pgId;
+      const mode = btn.dataset.pgAction as 'ict' | 'bn' | 'recent' | undefined;
+      const group = state.groups.find((g) => g.id === id);
+      if (group && mode) void openGroupAction(group, mode);
+    });
+  });
+
+  // Group custom keyword search
+  root.querySelectorAll<HTMLFormElement>('[data-pg-custom-form]').forEach((form) => {
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const id = form.dataset.pgCustomForm;
+      const input = form.querySelector('input');
+      const group = state.groups.find((g) => g.id === id);
+      if (group && input) {
+        void openGroupAction(group, 'custom', input.value);
+      }
+    });
+  });
 }
 
 function bindEvents(): void {
@@ -749,10 +1095,19 @@ function bindEvents(): void {
     });
   });
 
-  // Generic action buttons
-  appRoot.querySelectorAll<HTMLButtonElement>('[data-action]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
+  // Generic action buttons (buttons and clickable stat boxes)
+  appRoot.querySelectorAll<HTMLElement>('[data-action]').forEach((btn) => {
+    btn.addEventListener('click', async (ev) => {
       const action = btn.dataset.action;
+      if (action === 'clear-group-log') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        state.groupChangeLog = [];
+        saveGroupChangeLog([]);
+        showToast('পরিবর্তনের লগ পরিষ্কার করা হয়েছে।');
+        render();
+        return;
+      }
       if (action === 'refresh') {
         if (state.settings.feedUrl) {
           await loadLiveFeed(false);
@@ -763,6 +1118,10 @@ function bindEvents(): void {
         state.tab = 'settings';
         await refreshSyncStatus();
         render();
+      } else if (action === 'go-groups') {
+        state.tab = 'private';
+        render();
+        window.scrollTo({ top: 0, behavior: 'smooth' });
       } else if (action === 'load-demo') {
         await loadDemo();
         state.tab = 'feed';
@@ -770,7 +1129,16 @@ function bindEvents(): void {
       } else if (action === 'mark-all-read') {
         await markAllRead();
       } else if (action === 'import-defaults') {
-        importDefaultPrivateGroups();
+        syncDefaultGroupsFromFeed();
+      } else if (action === 'restore-defaults') {
+        restoreBundledDefaultGroups();
+      } else if (action === 'copy-groups-json') {
+        await copyPublicGroupsJson();
+      } else if (action === 'dismiss-change-banner') {
+        state.lastGroupChange = null;
+        render();
+      } else if (action === 'undo-remove') {
+        undoLastRemove();
       } else if (action === 'save-and-sync') {
         const input = document.getElementById('feed-url-input') as HTMLInputElement | null;
         const url = (input?.value || '').trim();
@@ -832,50 +1200,69 @@ function bindEvents(): void {
     });
   });
 
-  // Add private group form
+  // Group filter chips
+  appRoot.querySelectorAll<HTMLButtonElement>('[data-group-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const f = btn.dataset.groupFilter as GroupFilter | undefined;
+      if (f) {
+        state.groupFilter = f;
+        render();
+      }
+    });
+  });
+
+  // Group live search (updates only the list container so typing keeps focus)
+  const searchInput = document.getElementById('group-search-input') as HTMLInputElement | null;
+  if (searchInput) {
+    searchInput.addEventListener('input', () => {
+      state.groupSearchQuery = searchInput.value;
+      const container = document.getElementById('groups-list-container');
+      if (container) {
+        container.innerHTML = renderGroupCardsHtml();
+        bindGroupCardEvents(container);
+      }
+    });
+  }
+
+  // Privacy toggle selector inside Add Group form
+  appRoot.querySelectorAll<HTMLLabelElement>('[data-privacy-opt]').forEach((lbl) => {
+    lbl.addEventListener('click', () => {
+      const val = lbl.dataset.privacyOpt as GroupPrivacy | undefined;
+      if (!val) return;
+      state.newGroupPrivacy = val;
+      appRoot.querySelectorAll<HTMLLabelElement>('[data-privacy-opt]').forEach((el) => {
+        el.classList.remove('active-public', 'active-private');
+        const radio = el.querySelector('input') as HTMLInputElement | null;
+        if (el.dataset.privacyOpt === val) {
+          el.classList.add(val === 'public' ? 'active-public' : 'active-private');
+          if (radio) radio.checked = true;
+        } else if (radio) {
+          radio.checked = false;
+        }
+      });
+    });
+  });
+
+  // Add group form
   const addForm = document.getElementById('add-group-form') as HTMLFormElement | null;
   if (addForm) {
     addForm.addEventListener('submit', (e) => {
       e.preventDefault();
       const nameInput = document.getElementById('pg-name') as HTMLInputElement;
       const urlInput = document.getElementById('pg-url') as HTMLInputElement;
-      if (addPrivateGroup(nameInput.value, urlInput.value)) {
+      const checkedRadio = addForm.querySelector(
+        'input[name="pg-privacy"]:checked'
+      ) as HTMLInputElement | null;
+      const privacy: GroupPrivacy =
+        checkedRadio?.value === 'private' ? 'private' : state.newGroupPrivacy;
+      if (addGroup(nameInput.value, urlInput.value, privacy)) {
         nameInput.value = '';
         urlInput.value = '';
       }
     });
   }
 
-  // Delete private group
-  appRoot.querySelectorAll<HTMLButtonElement>('[data-del-group]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const id = btn.dataset.delGroup;
-      if (id) deletePrivateGroup(id);
-    });
-  });
-
-  // Private group quick buttons
-  appRoot.querySelectorAll<HTMLButtonElement>('[data-pg-action]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const id = btn.dataset.pgId;
-      const mode = btn.dataset.pgAction as 'ict' | 'bn' | 'recent' | undefined;
-      const group = state.privateGroups.find((g) => g.id === id);
-      if (group && mode) void openPrivateGroupAction(group, mode);
-    });
-  });
-
-  // Private group custom keyword search
-  appRoot.querySelectorAll<HTMLFormElement>('[data-pg-custom-form]').forEach((form) => {
-    form.addEventListener('submit', (e) => {
-      e.preventDefault();
-      const id = form.dataset.pgCustomForm;
-      const input = form.querySelector('input');
-      const group = state.privateGroups.find((g) => g.id === id);
-      if (group && input) {
-        void openPrivateGroupAction(group, 'custom', input.value);
-      }
-    });
-  });
+  bindGroupCardEvents(appRoot);
 
   // Settings toggles & selects
   const toggleSync = document.getElementById('toggle-sync') as HTMLInputElement | null;

@@ -1,15 +1,29 @@
-import type { AppSettings, FeedResponse, PrivateGroup } from '../types';
+import groupsConfig from '../../config/groups.json';
+import type {
+  AppSettings,
+  FeedResponse,
+  GroupChangeEvent,
+  GroupPrivacy,
+  ManagedGroup,
+  PrivateGroup,
+} from '../types';
 
 const KEYS = {
   settings: 'ict_radar_settings_v1',
   privateGroups: 'ict_radar_private_groups_v1',
+  managedGroups: 'ict_radar_managed_groups_v2',
+  groupsSeeded: 'ict_radar_groups_seeded_v2',
+  groupChangeLog: 'ict_radar_group_log_v1',
   readIds: 'ict_radar_read_ids_v1',
   bookmarkedIds: 'ict_radar_bookmarked_ids_v1',
   cachedFeed: 'ict_radar_cached_feed_v1',
 } as const;
 
+export const DEFAULT_FEED_URL = 'https://abid45342.github.io/ict-tuition-radar/feed.json';
+const MAX_GROUP_LOG = 25;
+
 export const DEFAULT_SETTINGS: AppSettings = {
-  feedUrl: '',
+  feedUrl: DEFAULT_FEED_URL,
   syncEnabled: false,
   intervalMinutes: 30,
   privateReminderEnabled: false,
@@ -40,7 +54,12 @@ export function loadSettings(): AppSettings {
   const interval = Number(saved.intervalMinutes);
   const reminderHours = Number(saved.privateReminderHours);
   return {
-    feedUrl: typeof saved.feedUrl === 'string' ? saved.feedUrl.trim() : '',
+    feedUrl:
+      typeof saved.feedUrl === 'string' && saved.feedUrl.trim().length > 0
+        ? saved.feedUrl.trim()
+        : typeof saved.feedUrl === 'string'
+        ? ''
+        : DEFAULT_SETTINGS.feedUrl,
     syncEnabled: Boolean(saved.syncEnabled),
     intervalMinutes: [15, 30, 60, 180].includes(interval) ? interval : 30,
     privateReminderEnabled: Boolean(saved.privateReminderEnabled),
@@ -56,14 +75,158 @@ export function saveSettings(settings: AppSettings): void {
   safeWriteJson(KEYS.settings, settings);
 }
 
+interface RawConfigGroup {
+  name?: string;
+  url?: string;
+  enabled?: boolean;
+}
+
+export function buildBundledDefaultGroups(): ManagedGroup[] {
+  const result: ManagedGroup[] = [];
+  const seen = new Set<string>();
+  const nowIso = new Date().toISOString();
+
+  const pushGroup = (item: RawConfigGroup, privacy: GroupPrivacy, idx: number): void => {
+    const rawUrl = typeof item?.url === 'string' ? item.url.trim() : '';
+    if (!rawUrl || rawUrl.includes('REPLACE_WITH_')) return;
+    if (privacy === 'public' && item.enabled === false) return;
+    const slug = extractFacebookGroupSlug(rawUrl);
+    if (!slug) return;
+    const key = slug.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    const name =
+      typeof item?.name === 'string' && item.name.trim()
+        ? item.name.trim()
+        : `Facebook Group (${slug})`;
+    result.push({
+      id: `def-${privacy}-${idx}-${key}`,
+      name,
+      slug,
+      url: buildFacebookGroupUrl(slug),
+      privacy,
+      addedAt: nowIso,
+      isDefault: true,
+    });
+  };
+
+  const pubList = Array.isArray(groupsConfig.public_groups)
+    ? (groupsConfig.public_groups as RawConfigGroup[])
+    : [];
+  const privList = Array.isArray(groupsConfig.private_groups)
+    ? (groupsConfig.private_groups as RawConfigGroup[])
+    : [];
+
+  pubList.forEach((g, idx) => pushGroup(g, 'public', idx));
+  privList.forEach((g, idx) => pushGroup(g, 'private', idx));
+  return result;
+}
+
+function normalizeStoredGroup(raw: Partial<ManagedGroup>): ManagedGroup | null {
+  if (!raw || typeof raw.id !== 'string' || typeof raw.slug !== 'string') return null;
+  const slug = raw.slug.trim();
+  if (!slug) return null;
+  const privacy: GroupPrivacy = raw.privacy === 'private' ? 'private' : 'public';
+  return {
+    id: raw.id,
+    name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : `Facebook Group (${slug})`,
+    slug,
+    url: buildFacebookGroupUrl(slug),
+    privacy,
+    lastCheckedAt: typeof raw.lastCheckedAt === 'string' ? raw.lastCheckedAt : undefined,
+    addedAt: typeof raw.addedAt === 'string' ? raw.addedAt : undefined,
+    isDefault: Boolean(raw.isDefault),
+  };
+}
+
+export function loadManagedGroups(): ManagedGroup[] {
+  let isSeeded = false;
+  try {
+    isSeeded = localStorage.getItem(KEYS.groupsSeeded) === '1';
+  } catch {
+    isSeeded = false;
+  }
+
+  if (isSeeded) {
+    const list = safeReadJson<Partial<ManagedGroup>[]>(KEYS.managedGroups, []);
+    if (!Array.isArray(list)) return [];
+    return list
+      .map(normalizeStoredGroup)
+      .filter((g): g is ManagedGroup => g !== null);
+  }
+
+  // First load: seed with bundled 46 public tuition groups + migrate legacy v1 private groups
+  const defaults = buildBundledDefaultGroups();
+  const seen = new Set(defaults.map((g) => g.slug.toLowerCase()));
+  const legacy = safeReadJson<Partial<PrivateGroup>[]>(KEYS.privateGroups, []);
+  const migrated: ManagedGroup[] = [];
+
+  if (Array.isArray(legacy)) {
+    for (const item of legacy) {
+      if (!item || typeof item.slug !== 'string') continue;
+      const slug = item.slug.trim();
+      if (!slug || seen.has(slug.toLowerCase())) continue;
+      seen.add(slug.toLowerCase());
+      migrated.push({
+        id: typeof item.id === 'string' ? item.id : `mig-${Date.now()}-${slug}`,
+        name:
+          typeof item.name === 'string' && item.name.trim()
+            ? item.name.trim()
+            : `Facebook Group (${slug})`,
+        slug,
+        url: buildFacebookGroupUrl(slug),
+        privacy: 'private',
+        lastCheckedAt: typeof item.lastCheckedAt === 'string' ? item.lastCheckedAt : undefined,
+        addedAt: new Date().toISOString(),
+        isDefault: false,
+      });
+    }
+  }
+
+  const combined = [...migrated, ...defaults];
+  saveManagedGroups(combined);
+  try {
+    localStorage.setItem(KEYS.groupsSeeded, '1');
+  } catch {
+    // Ignore restricted webview storage errors.
+  }
+  return combined;
+}
+
+export function saveManagedGroups(groups: ManagedGroup[]): void {
+  safeWriteJson(KEYS.managedGroups, groups);
+  try {
+    localStorage.setItem(KEYS.groupsSeeded, '1');
+  } catch {
+    // Ignore restricted webview storage errors.
+  }
+}
+
 export function loadPrivateGroups(): PrivateGroup[] {
-  const list = safeReadJson<PrivateGroup[]>(KEYS.privateGroups, []);
-  if (!Array.isArray(list)) return [];
-  return list.filter((g) => g && typeof g.id === 'string' && typeof g.slug === 'string');
+  return loadManagedGroups();
 }
 
 export function savePrivateGroups(groups: PrivateGroup[]): void {
-  safeWriteJson(KEYS.privateGroups, groups);
+  saveManagedGroups(groups);
+}
+
+export function loadGroupChangeLog(): GroupChangeEvent[] {
+  const arr = safeReadJson<GroupChangeEvent[]>(KEYS.groupChangeLog, []);
+  if (!Array.isArray(arr)) return [];
+  return arr
+    .filter(
+      (e): e is GroupChangeEvent =>
+        Boolean(e) &&
+        typeof e.id === 'string' &&
+        (e.action === 'added' || e.action === 'removed') &&
+        typeof e.groupName === 'string' &&
+        typeof e.groupUrl === 'string'
+    )
+    .slice(0, MAX_GROUP_LOG);
+}
+
+export function saveGroupChangeLog(events: GroupChangeEvent[]): void {
+  safeWriteJson(KEYS.groupChangeLog, events.slice(0, MAX_GROUP_LOG));
 }
 
 export function loadIdSet(kind: 'read' | 'bookmarked'): Set<string> {

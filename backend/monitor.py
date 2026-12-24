@@ -112,7 +112,7 @@ def fetch_apify_posts(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=180) as resp:
+    with urllib.request.urlopen(req, timeout=290) as resp:
         raw = json.loads(resp.read().decode("utf-8"))
         if isinstance(raw, list):
             return raw
@@ -179,6 +179,19 @@ def send_telegram_alert(bot_token: str, chat_id: str, post: dict[str, Any]) -> N
         print(f"[warn] Telegram push failed: {exc}")
 
 
+def build_default_public_groups(config: dict[str, Any]) -> list[dict[str, str]]:
+    result: list[dict[str, str]] = []
+    for item in config.get("public_groups", []):
+        if not isinstance(item, dict) or not item.get("enabled"):
+            continue
+        url = str(item.get("url") or "").strip()
+        name = str(item.get("name") or "").strip()
+        if not url or "REPLACE_WITH_" in url:
+            continue
+        result.append({"name": name or "Public Group", "url": url})
+    return result
+
+
 def build_default_private_groups(config: dict[str, Any]) -> list[dict[str, str]]:
     result: list[dict[str, str]] = []
     for item in config.get("private_groups", []):
@@ -200,6 +213,7 @@ def build_feed_payload(
         "updatedAt": utc_now_iso(),
         "totalPosts": len(posts),
         "posts": posts,
+        "defaultPublicGroups": build_default_public_groups(config),
         "defaultPrivateGroups": build_default_private_groups(config),
     }
 

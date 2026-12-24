@@ -103,6 +103,28 @@ class FilterTests(unittest.TestCase):
                 payload2 = json.loads(docs_feed.read_text(encoding="utf-8"))
                 self.assertEqual(payload2["totalPosts"], 2)
 
+    def test_default_public_groups_exported_in_feed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            seen_path = tmp_path / "seen_ids.json"
+            data_feed = tmp_path / "data_feed.json"
+            docs_feed = tmp_path / "docs_feed.json"
+            with (
+                mock.patch.object(monitor, "SEEN_PATH", seen_path),
+                mock.patch.object(monitor, "DATA_FEED_PATH", data_feed),
+                mock.patch.object(monitor, "DOCS_FEED_PATH", docs_feed),
+            ):
+                rc = monitor.run_monitor(dry_run=True)
+                self.assertEqual(rc, 0)
+                payload = json.loads(docs_feed.read_text(encoding="utf-8"))
+                default_public = payload.get("defaultPublicGroups", [])
+                self.assertEqual(len(default_public), 46)
+                for item in default_public:
+                    self.assertTrue(item.get("name"))
+                    self.assertTrue(
+                        str(item.get("url", "")).startswith("https://www.facebook.com/groups/")
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,15 +18,34 @@ export interface FeedResponse {
   updatedAt: string;
   totalPosts: number;
   posts: TuitionPost[];
+  defaultPublicGroups?: DefaultPrivateGroup[];
   defaultPrivateGroups?: DefaultPrivateGroup[];
 }
 
-export interface PrivateGroup {
+export type GroupPrivacy = 'public' | 'private';
+export type GroupFilter = 'all' | 'public' | 'private';
+
+export interface ManagedGroup {
   id: string;
   name: string;
   url: string;
   slug: string;
+  privacy: GroupPrivacy;
   lastCheckedAt?: string;
+  addedAt?: string;
+  isDefault?: boolean;
+}
+
+export type PrivateGroup = ManagedGroup;
+
+export interface GroupChangeEvent {
+  id: string;
+  action: 'added' | 'removed';
+  groupName: string;
+  groupUrl: string;
+  slug: string;
+  privacy: GroupPrivacy;
+  timestamp: string;
 }
 
 export interface AppSettings {
