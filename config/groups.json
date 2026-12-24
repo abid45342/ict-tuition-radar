@@ -1,0 +1,67 @@
+{
+  "public_groups": [
+    {
+      "name": "Example Public Tuition Group (Paste your real group URL & set enabled: true)",
+      "url": "https://www.facebook.com/groups/REPLACE_WITH_PUBLIC_GROUP_SLUG",
+      "tuition_only_group": true,
+      "enabled": false
+    }
+  ],
+  "private_groups": [
+    {
+      "name": "Example Private Group (Optional — imported into Android app 1-tap list)",
+      "url": "https://www.facebook.com/groups/REPLACE_WITH_PRIVATE_GROUP_SLUG"
+    }
+  ],
+  "keywords": {
+    "ict": [
+      "ict",
+      "আইসিটি",
+      "hsc ict",
+      "এইচএসসি আইসিটি",
+      "তথ্য ও যোগাযোগ প্রযুক্তি",
+      "information and communication technology",
+      "html",
+      "c programming",
+      "সংখ্যা পদ্ধতি",
+      "number system",
+      "logic gate",
+      "লজিক গেট"
+    ],
+    "tuition": [
+      "tuition",
+      "tutor",
+      "টিউশন",
+      "টিউশনি",
+      "টিউটর",
+      "শিক্ষক",
+      "পড়াতে",
+      "পড়াতে",
+      "বাসায়",
+      "বাসায়",
+      "হোম টিউটর",
+      "home tutor",
+      "student",
+      "স্টুডেন্ট",
+      "hsc",
+      "এইচএসসি",
+      "একাদশ",
+      "দ্বাদশ",
+      "class 11",
+      "class 12",
+      "batch",
+      "ব্যাচ"
+    ],
+    "exclude": [
+      "টিউশন খুঁজছি",
+      "টিউশনি খুঁজছি",
+      "আমি পড়াতে চাই",
+      "আমি পড়াতে চাই",
+      "tutor available",
+      "available for tuition",
+      "need a tuition"
+    ]
+  },
+  "max_posts_per_group": 15,
+  "max_feed_items": 100
+}

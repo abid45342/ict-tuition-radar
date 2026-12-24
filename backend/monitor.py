@@ -1,0 +1,341 @@
+"""24/7 cloud monitor for Public Facebook Groups -> docs/feed.json + optional push.
+
+Pure Python standard library (zero pip dependencies) for fast GitHub Actions runs.
+Usage:
+  python backend/monitor.py             # Live mode (uses APIFY_TOKEN env var)
+  python backend/monitor.py --dry-run   # Local test using sample_apify_response.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+# Ensure sibling import works regardless of working directory
+SCRIPT_DIR = Path(__file__).resolve().parent
+ROOT_DIR = SCRIPT_DIR.parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from filter import evaluate_post, make_post_id  # noqa: E402
+
+CONFIG_PATH = ROOT_DIR / "config" / "groups.json"
+SEEN_PATH = ROOT_DIR / "data" / "seen_ids.json"
+DATA_FEED_PATH = ROOT_DIR / "data" / "feed.json"
+DOCS_FEED_PATH = ROOT_DIR / "docs" / "feed.json"
+SAMPLE_PATH = SCRIPT_DIR / "sample_apify_response.json"
+APIFY_ACTOR_URL = (
+    "https://api.apify.com/v2/acts/apify~facebook-groups-scraper/"
+    "run-sync-get-dataset-items"
+)
+MAX_SEEN_IDS = 1000
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def read_json(path: Path, default: Any) -> Any:
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"[warn] Could not read {path}: {exc}")
+        return default
+
+
+def write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def normalize_group_url(url: str) -> str:
+    return url.split("?")[0].rstrip("/").lower()
+
+
+def extract_post_text(raw: dict[str, Any]) -> str:
+    for key in ("text", "message", "postText", "content"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def extract_group_url(raw: dict[str, Any]) -> str:
+    for key in ("groupUrl", "facebookUrl", "inputUrl", "pageUrl"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def extract_published_at(raw: dict[str, Any]) -> str:
+    for key in ("time", "publishedAt", "date", "createdAt"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    ts = raw.get("timestamp")
+    if isinstance(ts, (int, float)) and ts > 0:
+        if ts > 1_000_000_000_000:
+            ts = ts / 1000.0
+        return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return utc_now_iso()
+
+
+def fetch_apify_posts(
+    enabled_groups: list[dict[str, Any]],
+    max_posts_per_group: int,
+    token: str,
+) -> list[dict[str, Any]]:
+    endpoint = f"{APIFY_ACTOR_URL}?token={urllib.parse.quote(token)}"
+    payload = {
+        "startUrls": [{"url": g["url"]} for g in enabled_groups],
+        "resultsLimit": max_posts_per_group,
+        "viewOption": "CHRONOLOGICAL",
+    }
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=180) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+        if isinstance(raw, list):
+            return raw
+        return []
+
+
+def send_ntfy_alert(topic: str, post: dict[str, Any]) -> None:
+    url = f"https://ntfy.sh/{urllib.parse.quote(topic.strip())}"
+    snippet = post["text"][:220] + ("..." if len(post["text"]) > 220 else "")
+    title = f"ICT Tuition: {post['groupName']}"[:80]
+    headers = {
+        "Title": title.encode("utf-8").decode("latin-1", errors="ignore") or "New ICT Tuition",
+        "Priority": "high",
+        "Tags": "books,bell",
+    }
+    if post.get("url"):
+        headers["Click"] = post["url"]
+    req = urllib.request.Request(
+        url,
+        data=snippet.encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15):
+            pass
+    except urllib.error.URLError as exc:
+        print(f"[warn] ntfy push failed: {exc}")
+
+
+def send_telegram_alert(bot_token: str, chat_id: str, post: dict[str, Any]) -> None:
+    api_url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    snippet = post["text"][:350] + ("..." if len(post["text"]) > 350 else "")
+    kws = ", ".join(post.get("matchedKeywords", [])[:5])
+    text_lines = [
+        f"নতুন HSC ICT টিউশন!",
+        f"গ্রুপ: {post['groupName']}",
+    ]
+    if kws:
+        text_lines.append(f"কিওয়ার্ড: {kws}")
+    text_lines.append("")
+    text_lines.append(snippet)
+    if post.get("url"):
+        text_lines.append("")
+        text_lines.append(post["url"])
+
+    payload = json.dumps(
+        {
+            "chat_id": chat_id,
+            "text": "\n".join(text_lines),
+            "disable_web_page_preview": False,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        api_url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15):
+            pass
+    except urllib.error.URLError as exc:
+        print(f"[warn] Telegram push failed: {exc}")
+
+
+def build_default_private_groups(config: dict[str, Any]) -> list[dict[str, str]]:
+    result: list[dict[str, str]] = []
+    for item in config.get("private_groups", []):
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
+        name = str(item.get("name") or "").strip()
+        if not url or "REPLACE_WITH_" in url:
+            continue
+        result.append({"name": name or "Private Group", "url": url})
+    return result
+
+
+def build_feed_payload(
+    posts: list[dict[str, Any]],
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "updatedAt": utc_now_iso(),
+        "totalPosts": len(posts),
+        "posts": posts,
+        "defaultPrivateGroups": build_default_private_groups(config),
+    }
+
+
+def run_monitor(dry_run: bool = False) -> int:
+    config = read_json(CONFIG_PATH, {})
+    max_posts_per_group = int(config.get("max_posts_per_group", 15))
+    max_feed_items = int(config.get("max_feed_items", 100))
+
+    seen_list: list[str] = read_json(SEEN_PATH, [])
+    if not isinstance(seen_list, list):
+        seen_list = []
+    seen_set = set(str(x) for x in seen_list)
+
+    existing_feed = read_json(DATA_FEED_PATH, {"posts": []})
+    existing_posts: list[dict[str, Any]] = (
+        existing_feed.get("posts", []) if isinstance(existing_feed, dict) else []
+    )
+
+    public_groups: list[dict[str, Any]] = [
+        g
+        for g in config.get("public_groups", [])
+        if isinstance(g, dict) and g.get("enabled") and g.get("url")
+    ]
+    group_lookup = {normalize_group_url(g["url"]): g for g in public_groups}
+
+    if dry_run:
+        print(f"[info] Dry run using {SAMPLE_PATH}")
+        raw_posts: list[dict[str, Any]] = read_json(SAMPLE_PATH, [])
+    else:
+        token = os.environ.get("APIFY_TOKEN", "").strip()
+        if not public_groups:
+            print("[info] No enabled public_groups configured in config/groups.json. Syncing empty/existing feed.")
+            feed_payload = build_feed_payload(existing_posts[:max_feed_items], config)
+            write_json(DATA_FEED_PATH, feed_payload)
+            write_json(DOCS_FEED_PATH, feed_payload)
+            return 0
+        if not token:
+            print("[info] APIFY_TOKEN is not set. Keeping existing feed unchanged.")
+            feed_payload = build_feed_payload(existing_posts[:max_feed_items], config)
+            write_json(DATA_FEED_PATH, feed_payload)
+            write_json(DOCS_FEED_PATH, feed_payload)
+            return 0
+        try:
+            raw_posts = fetch_apify_posts(public_groups, max_posts_per_group, token)
+        except (urllib.error.URLError, json.JSONDecodeError, TimeoutError) as exc:
+            print(f"[error] Apify fetch failed: {exc}")
+            return 1
+
+    print(f"[info] Inspecting {len(raw_posts)} fetched post(s)...")
+    new_matches: list[dict[str, Any]] = []
+    new_seen_ids: list[str] = []
+
+    for raw in raw_posts:
+        if not isinstance(raw, dict):
+            continue
+        group_url = extract_group_url(raw)
+        post_id = make_post_id(raw, group_url)
+        if post_id in seen_set:
+            continue
+
+        group_meta = group_lookup.get(normalize_group_url(group_url), {})
+        tuition_only = bool(group_meta.get("tuition_only_group", True))
+        text = extract_post_text(raw)
+        is_match, matched_keywords = evaluate_post(text, config, tuition_only_group=tuition_only)
+
+        # Mark non-matching posts seen too so we skip them efficiently next run
+        seen_set.add(post_id)
+        new_seen_ids.append(post_id)
+
+        if not is_match:
+            continue
+
+        group_name = (
+            group_meta.get("name")
+            or str(raw.get("groupName") or raw.get("groupTitle") or "").strip()
+            or "Facebook Public Group"
+        )
+        post_url = str(raw.get("url") or raw.get("postUrl") or group_url or "").strip()
+        new_matches.append(
+            {
+                "id": post_id,
+                "groupName": group_name,
+                "groupUrl": group_url,
+                "text": text,
+                "url": post_url,
+                "publishedAt": extract_published_at(raw),
+                "matchedKeywords": matched_keywords,
+                "source": "dry_run" if dry_run else "public_group",
+            }
+        )
+
+    print(f"[info] Matched {len(new_matches)} new ICT tuition post(s).")
+
+    # Merge newest first and deduplicate by ID
+    merged_posts: list[dict[str, Any]] = []
+    used_ids: set[str] = set()
+    for p in new_matches + existing_posts:
+        pid = str(p.get("id", ""))
+        if not pid or pid in used_ids:
+            continue
+        used_ids.add(pid)
+        merged_posts.append(p)
+        if len(merged_posts) >= max_feed_items:
+            break
+
+    updated_seen = (seen_list + new_seen_ids)[-MAX_SEEN_IDS:]
+    feed_payload = build_feed_payload(merged_posts, config)
+
+    write_json(SEEN_PATH, updated_seen)
+    write_json(DATA_FEED_PATH, feed_payload)
+    write_json(DOCS_FEED_PATH, feed_payload)
+
+    if not dry_run and new_matches:
+        ntfy_topic = os.environ.get("NTFY_TOPIC", "").strip()
+        tg_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+        tg_chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+        for post in new_matches[:5]:
+            if ntfy_topic:
+                send_ntfy_alert(ntfy_topic, post)
+            if tg_token and tg_chat_id:
+                send_telegram_alert(tg_token, tg_chat_id, post)
+
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="ICT Tuition Radar public group monitor")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run against backend/sample_apify_response.json without calling Apify",
+    )
+    args = parser.parse_args()
+    return run_monitor(dry_run=args.dry_run)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,37 @@
+{
+  "updatedAt": "2026-12-24T06:00:00Z",
+  "totalPosts": 3,
+  "posts": [
+    {
+      "id": "demo-ict-001",
+      "groupName": "Dhaka Tuition Media (Demo)",
+      "groupUrl": "https://www.facebook.com/groups/example-public-tuition-1",
+      "text": "Urgent Home Tutor Needed! Class: HSC 1st Year (Science). Subject: আইসিটি (ICT). Location: ধানমন্ডি ১৫, ঢাকা। সপ্তাহে ৩ দিন, বেতন ৬,০০০ টাকা। অভিজ্ঞ ও আন্তরিক শিক্ষক ইনবক্স করুন।",
+      "url": "https://www.facebook.com/groups/example-public-tuition-1/posts/1001",
+      "publishedAt": "2026-12-24T05:20:00Z",
+      "matchedKeywords": ["ict", "আইসিটি", "hsc", "টিউটর"],
+      "source": "demo"
+    },
+    {
+      "id": "demo-ict-002",
+      "groupName": "BD Tutor & Tuition Hub (Demo)",
+      "groupUrl": "https://www.facebook.com/groups/example-public-tuition-2",
+      "text": "Need an experienced ICT tutor for HSC 2027 batch student (English Version). HTML & C Programming focus. Area: Uttara Sector 7. 3 days/week, Honorarium: 7k.",
+      "url": "https://www.facebook.com/groups/example-public-tuition-2/posts/1002",
+      "publishedAt": "2026-12-24T03:45:00Z",
+      "matchedKeywords": ["ict", "html", "c programming", "tutor"],
+      "source": "demo"
+    },
+    {
+      "id": "demo-ict-003",
+      "groupName": "Mirpur Home Tuition (Demo)",
+      "groupUrl": "https://www.facebook.com/groups/example-public-tuition-3",
+      "text": "একাদশ শ্রেণির ছাত্রের জন্য মিরপুর ১০ এলাকায় বাসায় গিয়ে পড়ানোর জন্য একজন এইচএসসি আইসিটি ও সংখ্যা পদ্ধতি ভালো জানেন এমন শিক্ষক প্রয়োজন। সপ্তাহে ২–৩ দিন। আগ্রহীরা কমেন্ট করুন।",
+      "url": "https://www.facebook.com/groups/example-public-tuition-3/posts/1003",
+      "publishedAt": "2026-12-23T18:10:00Z",
+      "matchedKeywords": ["এইচএসসি আইসিটি", "সংখ্যা পদ্ধতি", "শিক্ষক"],
+      "source": "demo"
+    }
+  ],
+  "defaultPrivateGroups": []
+}
