@@ -4,6 +4,8 @@ import android.Manifest;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import androidx.work.Constraints;
@@ -229,6 +231,26 @@ public class TuitionRadarNativePlugin extends Plugin {
         String tab = MainActivity.consumeLaunchTab();
         JSObject res = new JSObject();
         res.put("tab", tab);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void getAppInfo(PluginCall call) {
+        JSObject res = new JSObject();
+        try {
+            PackageInfo pInfo = getContext()
+                .getPackageManager()
+                .getPackageInfo(getContext().getPackageName(), 0);
+            String versionName = pInfo.versionName != null ? pInfo.versionName : "1.0.0";
+            long versionCode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                ? pInfo.getLongVersionCode()
+                : pInfo.versionCode;
+            res.put("versionName", versionName);
+            res.put("versionCode", (int) versionCode);
+        } catch (PackageManager.NameNotFoundException ignored) {
+            res.put("versionName", "1.0.0");
+            res.put("versionCode", 1);
+        }
         call.resolve(res);
     }
 }

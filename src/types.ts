@@ -66,5 +66,20 @@ export interface NativeSyncStatus {
   notificationsGranted: boolean;
 }
 
+export interface AppVersionInfo {
+  versionName: string;
+  versionCode: number;
+}
+
+export interface AppUpdateInfo {
+  latestVersionName: string;
+  latestVersionCode: number;
+  downloadUrl: string;
+  releaseUrl: string;
+  releaseNotes: string;
+  publishedAt: string;
+  hasUpdate: boolean;
+}
+
 export type AppTab = 'feed' | 'private' | 'settings';
 export type FeedFilter = 'all' | 'unread' | 'bookmarked';

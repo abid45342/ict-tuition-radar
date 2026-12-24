@@ -1058,3 +1058,37 @@ textarea {
   flex-direction: column;
   gap: 9px;
 }
+
+/* In-app update banner */
+.update-banner {
+  background: linear-gradient(135deg, rgba(99, 102, 241, 0.22), rgba(16, 185, 129, 0.14));
+  border: 1px solid rgba(129, 140, 248, 0.55);
+  border-radius: var(--radius-lg);
+  padding: 13px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-shadow: var(--shadow);
+  animation: fadeSlideIn 0.2s ease-out;
+}
+
+.update-banner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.update-banner-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: #e0e7ff;
+}
+
+.update-banner-notes {
+  margin: 0;
+  font-size: 12.5px;
+  color: #cbd5e1;
+  line-height: 1.5;
+  white-space: pre-line;
+}

@@ -1,5 +1,5 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
-import type { NativeSyncStatus } from '../types';
+import type { AppVersionInfo, NativeSyncStatus } from '../types';
 
 export interface ConfigureSyncOptions {
   feedUrl: string;
@@ -19,6 +19,7 @@ export interface TuitionRadarNativePlugin {
   markSeenIds(opts: { ids: string[] }): Promise<{ ok: boolean }>;
   getSyncStatus(): Promise<NativeSyncStatus>;
   getLaunchTab(): Promise<{ tab: string }>;
+  getAppInfo(): Promise<AppVersionInfo>;
 }
 
 const nativePlugin = registerPlugin<TuitionRadarNativePlugin>('TuitionRadarNative');
@@ -116,5 +117,24 @@ export const nativeBridge = {
       }
     }
     return '';
+  },
+
+  async getAppInfo(): Promise<AppVersionInfo> {
+    const fallback: AppVersionInfo = {
+      versionName: import.meta.env.VITE_APP_VERSION_NAME || '1.0.0',
+      versionCode: Number(import.meta.env.VITE_APP_VERSION_CODE || 1),
+    };
+    if (isNativeAndroid()) {
+      try {
+        const res = await nativePlugin.getAppInfo();
+        return {
+          versionName: res.versionName || fallback.versionName,
+          versionCode: typeof res.versionCode === 'number' ? res.versionCode : fallback.versionCode,
+        };
+      } catch {
+        return fallback;
+      }
+    }
+    return fallback;
   },
 };

@@ -1,6 +1,7 @@
 import './styles.css';
 import { fetchDemoFeed, fetchFeed } from './services/feed';
 import { isNativeAndroid, nativeBridge } from './services/nativeBridge';
+import { checkForAppUpdate } from './services/update';
 import {
   buildBundledDefaultGroups,
   buildFacebookGroupRecentUrl,
@@ -21,6 +22,8 @@ import {
 import type {
   AppSettings,
   AppTab,
+  AppUpdateInfo,
+  AppVersionInfo,
   FeedFilter,
   FeedResponse,
   GroupChangeEvent,
@@ -46,6 +49,11 @@ interface AppState {
   readIds: Set<string>;
   bookmarkedIds: Set<string>;
   syncStatus: NativeSyncStatus | null;
+  appInfo: AppVersionInfo;
+  updateInfo: AppUpdateInfo | null;
+  checkingUpdate: boolean;
+  updateError: string;
+  updateBannerDismissed: boolean;
   loadingFeed: boolean;
   feedError: string;
   toastMessage: string;
@@ -67,6 +75,11 @@ const state: AppState = {
   readIds: loadIdSet('read'),
   bookmarkedIds: loadIdSet('bookmarked'),
   syncStatus: null,
+  appInfo: { versionName: '1.0.0', versionCode: 1 },
+  updateInfo: null,
+  checkingUpdate: false,
+  updateError: '',
+  updateBannerDismissed: false,
   loadingFeed: false,
   feedError: '',
   toastMessage: '',
@@ -501,11 +514,60 @@ async function openGroupAction(
   render();
 }
 
+async function checkAppUpdate(silent = false): Promise<void> {
+  if (state.checkingUpdate) return;
+  state.checkingUpdate = true;
+  state.updateError = '';
+  if (!silent) render();
+  try {
+    const info = await checkForAppUpdate(state.appInfo);
+    state.updateInfo = info;
+    if (info.hasUpdate) {
+      state.updateBannerDismissed = false;
+      if (!silent) {
+        showToast(`🚀 নতুন আপডেট পাওয়া গেছে: v${info.latestVersionName}`);
+      }
+    } else if (!silent) {
+      showToast(`✅ আপনার অ্যাপ আপ-টু-ডেট আছে (v${state.appInfo.versionName})।`);
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'আপডেট চেক করা যায়নি।';
+    state.updateError = msg;
+    if (!silent) showToast(msg);
+  } finally {
+    state.checkingUpdate = false;
+    render();
+  }
+}
+
+function renderUpdateBannerHtml(): string {
+  const info = state.updateInfo;
+  if (!info || !info.hasUpdate || state.updateBannerDismissed) return '';
+  return `
+    <div class="update-banner" role="status" aria-live="polite">
+      <div class="update-banner-head">
+        <div class="update-banner-title">🚀 নতুন অ্যাপ আপডেট পাওয়া গেছে! (v${escapeHtml(info.latestVersionName)})</div>
+        <button class="dismiss-btn" data-action="dismiss-update-banner" aria-label="বন্ধ করুন">✕</button>
+      </div>
+      ${
+        info.releaseNotes
+          ? `<p class="update-banner-notes">${escapeHtml(info.releaseNotes)}</p>`
+          : `<p class="update-banner-notes">ডাউনলোড করে ট্যাপ করলেই আগের সব ডেটা ঠিক রেখে আপডেট হয়ে যাবে।</p>`
+      }
+      <div class="btn-row">
+        <button class="btn btn-primary btn-sm" data-action="download-update">⬇️ আপডেট ডাউনলোড করুন</button>
+        <button class="btn btn-secondary btn-sm" data-action="go-settings">বিস্তারিত</button>
+      </div>
+    </div>
+  `;
+}
+
 function renderFeedTab(): string {
   const posts = getAllPosts();
   const unreadCount = getUnreadCount();
   const bookmarkedCount = posts.filter((p) => state.bookmarkedIds.has(p.id)).length;
   const visible = getFilteredPosts();
+  const updateBannerHtml = renderUpdateBannerHtml();
 
   const onboardingHtml = !state.settings.feedUrl
     ? `
@@ -629,7 +691,7 @@ function renderFeedTab(): string {
       )}${state.usingDemo ? ' (ডেমো ডেটা)' : ''}</p>`
     : '';
 
-  return `${onboardingHtml}${errorHtml}${statsHtml}${toolbarHtml}${listHtml}${updatedNote}`;
+  return `${updateBannerHtml}${onboardingHtml}${errorHtml}${statsHtml}${toolbarHtml}${listHtml}${updatedNote}`;
 }
 
 function renderGroupCardsHtml(): string {
@@ -941,6 +1003,62 @@ function renderSettingsTab(): string {
     </div>
 
     <div class="card">
+      <h2 class="card-title">⬆️ অ্যাপ আপডেট</h2>
+      <div class="status-list">
+        <div class="status-item">
+          <span class="label">বর্তমান ভার্সন</span>
+          <span class="val">v${escapeHtml(state.appInfo.versionName)} (Build ${state.appInfo.versionCode})</span>
+        </div>
+        <div class="status-item">
+          <span class="label">সর্বশেষ রিলিজ</span>
+          <span class="val ${
+            state.updateInfo?.hasUpdate
+              ? 'badge-warn'
+              : state.updateInfo
+              ? 'badge-ok'
+              : ''
+          }">
+            ${
+              state.checkingUpdate
+                ? 'চেক হচ্ছে...'
+                : state.updateInfo?.hasUpdate
+                ? `নতুন আপডেট: v${escapeHtml(state.updateInfo.latestVersionName)}`
+                : state.updateInfo
+                ? `আপ-টু-ডেট ✅ (v${escapeHtml(state.updateInfo.latestVersionName)})`
+                : 'এখনো চেক করা হয়নি'
+            }
+          </span>
+        </div>
+        ${
+          state.updateError
+            ? `<div class="status-item">
+                 <span class="label">ত্রুটি</span>
+                 <span class="val badge-err">${escapeHtml(state.updateError)}</span>
+               </div>`
+            : ''
+        }
+      </div>
+      ${
+        state.updateInfo?.hasUpdate && state.updateInfo.releaseNotes
+          ? `<p class="field-hint" style="margin-top:9px; color:#e2e8f0;">${escapeHtml(state.updateInfo.releaseNotes)}</p>`
+          : ''
+      }
+      <div class="btn-row" style="margin-top:12px;">
+        <button class="btn btn-secondary btn-sm" data-action="check-update" ${state.checkingUpdate ? 'disabled' : ''}>
+          ${state.checkingUpdate ? 'চেক হচ্ছে...' : '🔄 আপডেট চেক করুন'}
+        </button>
+        ${
+          state.updateInfo?.hasUpdate
+            ? `<button class="btn btn-primary btn-sm" data-action="download-update">⬇️ আপডেট ডাউনলোড করুন</button>`
+            : ''
+        }
+      </div>
+      <p class="field-hint" style="margin-top:9px;">
+        ডাউনলোড শেষ হলে APK ফাইলটি ট্যাপ করে <strong>Update</strong> চাপলেই আগের সব গ্রুপ, বুকমার্ক ও সেটিংস ঠিক রেখে আপডেট হয়ে যাবে।
+      </p>
+    </div>
+
+    <div class="card">
       <h2 class="card-title">📊 নেটিভ সিঙ্ক স্ট্যাটাস</h2>
       <div class="status-list">
         <div class="status-item">
@@ -1139,6 +1257,15 @@ function bindEvents(): void {
         render();
       } else if (action === 'undo-remove') {
         undoLastRemove();
+      } else if (action === 'check-update') {
+        await checkAppUpdate(false);
+      } else if (action === 'download-update') {
+        if (state.updateInfo?.downloadUrl) {
+          await nativeBridge.openExternalUrl(state.updateInfo.downloadUrl);
+        }
+      } else if (action === 'dismiss-update-banner') {
+        state.updateBannerDismissed = true;
+        render();
       } else if (action === 'save-and-sync') {
         const input = document.getElementById('feed-url-input') as HTMLInputElement | null;
         const url = (input?.value || '').trim();
@@ -1345,6 +1472,7 @@ async function bootstrap(): Promise<void> {
     state.tab = launchTab;
   }
 
+  state.appInfo = await nativeBridge.getAppInfo();
   await refreshSyncStatus();
   render();
 
@@ -1362,6 +1490,7 @@ async function bootstrap(): Promise<void> {
   if (state.settings.feedUrl) {
     await loadLiveFeed(true);
   }
+  void checkAppUpdate(true);
 }
 
 void bootstrap();
