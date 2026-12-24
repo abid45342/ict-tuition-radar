@@ -1115,7 +1115,7 @@ function render(): void {
         <div class="brand">
           <div class="brand-icon" aria-hidden="true">📡</div>
           <div class="brand-text">
-            <h1>ICT Tuition Radar</h1>
+            <h1>ICT Tuition Radar <span class="version-pill">v${escapeHtml(state.appInfo.versionName)}</span></h1>
             <p>${isNativeAndroid() ? 'অ্যান্ড্রয়েড ব্যাকগ্রাউন্ড অ্যালার্ট চালু' : 'HSC ICT টিউশন ট্র্যাকার'}</p>
           </div>
         </div>
