@@ -15,7 +15,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +37,7 @@ from filter import (  # noqa: E402
 CONFIG_PATH = ROOT_DIR / "config" / "groups.json"
 SEEN_PATH = ROOT_DIR / "data" / "seen_ids.json"
 SEEN_FINGERPRINTS_PATH = ROOT_DIR / "data" / "seen_fingerprints.json"
+LAST_RUN_PATH = ROOT_DIR / "data" / "last_run.json"
 DATA_FEED_PATH = ROOT_DIR / "data" / "feed.json"
 DOCS_FEED_PATH = ROOT_DIR / "docs" / "feed.json"
 SAMPLE_PATH = SCRIPT_DIR / "sample_apify_response.json"
@@ -46,6 +47,9 @@ APIFY_ACTOR_URL = (
 )
 MAX_SEEN_IDS = 1000
 MAX_SEEN_FINGERPRINTS = 2500
+MIN_LOOKBACK_HOURS = 1
+MAX_LOOKBACK_HOURS = 24
+OVERLAP_MINUTES = 15
 
 
 def utc_now_iso() -> str:
@@ -103,17 +107,51 @@ def extract_published_at(raw: dict[str, Any]) -> str:
     return utc_now_iso()
 
 
+def parse_iso_utc(iso_str: str) -> datetime | None:
+    if not iso_str:
+        return None
+    s = iso_str.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def compute_since_cutoff(last_run_iso: str, now_dt: datetime | None = None) -> datetime:
+    """Compute UTC cutoff timestamp from last run (with 15m overlap, clamped to 1h..24h)."""
+    now = now_dt or datetime.now(timezone.utc)
+    earliest = now - timedelta(hours=MAX_LOOKBACK_HOURS)
+    latest = now - timedelta(hours=MIN_LOOKBACK_HOURS)
+    prev = parse_iso_utc(last_run_iso)
+    if prev is None:
+        return now - timedelta(hours=4)
+    candidate = prev - timedelta(minutes=OVERLAP_MINUTES)
+    if candidate < earliest:
+        return earliest
+    if candidate > latest:
+        return latest
+    return candidate
+
+
 def fetch_apify_posts(
     enabled_groups: list[dict[str, Any]],
     max_posts_per_group: int,
     token: str,
+    only_posts_newer_than: str = "",
 ) -> list[dict[str, Any]]:
     endpoint = f"{APIFY_ACTOR_URL}?token={urllib.parse.quote(token)}"
-    payload = {
+    payload: dict[str, Any] = {
         "startUrls": [{"url": g["url"]} for g in enabled_groups],
         "resultsLimit": max_posts_per_group,
         "viewOption": "CHRONOLOGICAL",
     }
+    if only_posts_newer_than:
+        payload["onlyPostsNewerThan"] = only_posts_newer_than
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         endpoint,
@@ -267,6 +305,19 @@ def run_monitor(dry_run: bool = False) -> int:
     ]
     group_lookup = {normalize_group_url(g["url"]): g for g in public_groups}
 
+    last_run_data = read_json(LAST_RUN_PATH, {})
+    last_run_iso = (
+        str(last_run_data.get("last_run_at") or "").strip()
+        if isinstance(last_run_data, dict)
+        else ""
+    )
+    if not last_run_iso and isinstance(existing_feed, dict):
+        last_run_iso = str(existing_feed.get("updatedAt") or "").strip()
+
+    run_started_dt = datetime.now(timezone.utc)
+    cutoff_dt = compute_since_cutoff(last_run_iso, now_dt=run_started_dt)
+    cutoff_apify = cutoff_dt.strftime("%Y-%m-%dT%H:%M:%S")
+
     if dry_run:
         print(f"[info] Dry run using {SAMPLE_PATH}")
         raw_posts: list[dict[str, Any]] = read_json(SAMPLE_PATH, [])
@@ -284,8 +335,14 @@ def run_monitor(dry_run: bool = False) -> int:
             write_json(DATA_FEED_PATH, feed_payload)
             write_json(DOCS_FEED_PATH, feed_payload)
             return 0
+        print(f"[info] Fetching posts newer than {cutoff_apify}Z (limit {max_posts_per_group}/group)...")
         try:
-            raw_posts = fetch_apify_posts(public_groups, max_posts_per_group, token)
+            raw_posts = fetch_apify_posts(
+                public_groups,
+                max_posts_per_group,
+                token,
+                only_posts_newer_than=cutoff_apify,
+            )
         except (urllib.error.URLError, json.JSONDecodeError, TimeoutError) as exc:
             print(f"[error] Apify fetch failed: {exc}")
             return 1
@@ -325,6 +382,10 @@ def run_monitor(dry_run: bool = False) -> int:
         )
         post_url = str(raw.get("url") or raw.get("postUrl") or group_url or "").strip()
         published_at = extract_published_at(raw)
+        if not dry_run:
+            pub_dt = parse_iso_utc(published_at)
+            if pub_dt is not None and pub_dt < cutoff_dt:
+                continue
 
         for item_text, section_gender in items:
             is_match, matched_keywords = evaluate_post(
@@ -336,8 +397,9 @@ def run_monitor(dry_run: bool = False) -> int:
             if not is_match:
                 continue
 
-            fp = make_item_fingerprint(item_text)
-            code_sig = make_code_signature(item_text)
+            clean_text = item_text.replace(" [SECTION_EM]", "").replace("[SECTION_EM]", "").strip()
+            fp = make_item_fingerprint(clean_text)
+            code_sig = make_code_signature(clean_text)
             if dedupe_cross and (fp in seen_fp_set or (code_sig and code_sig in seen_fp_set)):
                 cross_post_dupes += 1
                 continue
@@ -353,7 +415,7 @@ def run_monitor(dry_run: bool = False) -> int:
                     "id": make_item_id(post_id, fp, is_split),
                     "groupName": group_name,
                     "groupUrl": group_url,
-                    "text": item_text,
+                    "text": clean_text,
                     "url": post_url,
                     "publishedAt": published_at,
                     "matchedKeywords": matched_keywords,
@@ -386,6 +448,14 @@ def run_monitor(dry_run: bool = False) -> int:
     write_json(SEEN_FINGERPRINTS_PATH, updated_fps)
     write_json(DATA_FEED_PATH, feed_payload)
     write_json(DOCS_FEED_PATH, feed_payload)
+    if not dry_run:
+        write_json(
+            LAST_RUN_PATH,
+            {
+                "last_run_at": run_started_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "only_posts_newer_than": f"{cutoff_apify}Z",
+            },
+        )
 
     if not dry_run and new_matches:
         ntfy_topic = os.environ.get("NTFY_TOPIC", "").strip()

@@ -345,10 +345,12 @@
     "allow_class8_math_science": true,
     "class8_min_salary": 5000,
     "class8_include_if_salary_missing": true,
+    "class8_exclude_em_ev": true,
+    "class8_exclude_english_subject": true,
     "exclude_female_only": true,
     "dedupe_cross_posts": true,
     "extract_preferred_lines_only": true
   },
-  "max_posts_per_group": 15,
+  "max_posts_per_group": 25,
   "max_feed_items": 100
 }

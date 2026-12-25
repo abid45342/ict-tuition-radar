@@ -166,6 +166,24 @@ _ALL_SUB_KW_RE = re.compile(
     re.I,
 )
 
+# English Medium / English Version / Cambridge / Edexcel indicators (excluded for Class 8)
+_EM_EV_MEDIUM_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"e\.?\s*m\.?|e\.?\s*v\.?|"
+    r"english\s*medium|english\s*version|eng\.?\s*medium|eng\.?\s*version|"
+    r"cambrid?ge|edexc?el+|edex|ib|igcse|o[\s'\-]?level|a[\s'\-]?level|"
+    r"math\s*b|pure\s*math"
+    r")(?![a-z0-9])|"
+    r"(?:ইংলিশ\s*(?:মিডিয়াম|মিডিয়াম|ভার্সন|ভার্শন)|ইংরেজি\s*(?:মাধ্যম|ভার্সন|ভার্শন))",
+    re.I,
+)
+
+# English subject indicator (excluded for Class 8 when class8_exclude_english_subject is True)
+_ENGLISH_SUBJECT_RE = re.compile(
+    r"(?<![a-z0-9])(?:english|eng)(?![a-z0-9])|(?:ইংরেজি|ইংলিশ)",
+    re.I,
+)
+
 # Non-ICT subjects used when rules.ict_only_strict is True
 _NON_ICT_SUBJECT_RE = re.compile(
     r"(?<![a-z0-9])(?:"
@@ -432,6 +450,36 @@ def _extract_subject_focus(text: str) -> str:
     return cleaned
 
 
+def is_english_medium_or_version(text: str, section_is_em: bool = False) -> bool:
+    """Return True if a listing is English Medium (EM), English Version (EV), Cambridge, or Edexcel."""
+    if section_is_em:
+        return True
+    s = to_nfkc(text)
+    return _EM_EV_MEDIUM_RE.search(s) is not None
+
+
+def _has_english_subject(no_neg_raw: str) -> bool:
+    """Return True if the listing's subject includes English / Eng / ইংরেজি (ignoring EM/EV/BM labels)."""
+    subj = _extract_subject_focus(no_neg_raw)
+    subj_clean = re.sub(r"\b(?:english|bangla)\s*(?:version|medium)\b", " ", subj, flags=re.I)
+    subj_clean = re.sub(r"\b(?:english|eng)\s*(?:dept|department|dpt|honours|hons|bg|background)\b", " ", subj_clean, flags=re.I)
+    return _ENGLISH_SUBJECT_RE.search(subj_clean) is not None
+
+
+def _detect_section_is_em(text: str) -> bool:
+    """Detect whether a bulk post header declares an English Medium / Version list."""
+    lines = [ln.strip() for ln in to_nfkc(text).splitlines() if ln.strip()]
+    for ln in lines[:6]:
+        if re.search(
+            r"(?:\b\d+\+?\s*em\b|\benglish\s+medium\s*[—–\-]|\bem\s+(?:male|female)\s+tuition|"
+            r"\benglish\s+version\s*[—–\-]|\bev\s+(?:male|female)\s+tuition)",
+            ln,
+            re.I,
+        ):
+            return True
+    return False
+
+
 def _extract_ict_subject_segment(text: str, ict_list: list[str]) -> str:
     """Extract the subject clause for strict ICT-only verification."""
     s = to_nfkc(text)
@@ -568,6 +616,9 @@ def extract_tuition_items(raw_post_text: str) -> list[tuple[str, str | None]]:
     if not full_text:
         return []
 
+    # If the whole bulk post declares itself as an EM/EV list, tag items accordingly so Class 8 EM/EV exclusion catches them
+    post_is_em_tag = "[SECTION_EM]"
+    post_is_em = _detect_section_is_em(full_text)
     fallback_phone = _extract_contact_phone(full_text)
     raw_lines = [ln.strip() for ln in full_text.split("\n")]
     non_empty = [ln for ln in raw_lines if ln]
@@ -715,6 +766,8 @@ def extract_tuition_items(raw_post_text: str) -> list[tuple[str, str | None]]:
             section_gender = next_gender
 
         if len(items) >= 2:
+            if post_is_em:
+                return [(f"{txt} {post_is_em_tag}", sg) for txt, sg in items]
             return items
 
     # Single-tuition post fallback
@@ -722,6 +775,10 @@ def extract_tuition_items(raw_post_text: str) -> list[tuple[str, str | None]]:
     if not cleaned_single:
         return []
     return [(cleaned_single, None)]
+
+
+def _strip_internal_tags(text: str) -> str:
+    return text.replace(" [SECTION_EM]", "").replace("[SECTION_EM]", "").strip()
 
 
 def evaluate_post(
@@ -735,17 +792,23 @@ def evaluate_post(
     Rules (from config['rules']):
     - Exclude tutor self-promo phrases from keywords.exclude.
     - Exclude female-only listings if rules.exclude_female_only is True.
-    - Accept if (ICT match, non-negated) OR (Class 8 + Math/Science/ICT/All,
-      excluding English-only, with salary >= class8_min_salary or missing/nego).
-    - Wait: if a listing is Class 8 AND mentions salary < class8_min_salary,
-      enforce the Class 8 minimum salary rule consistently.
+    - Track A (ICT): non-negated ICT (strict ICT-only if rules.ict_only_strict is True).
+    - Track B (Class 8): Math/Science/ICT/All, excluding EM/EV/Cambridge/Edexcel if
+      rules.class8_exclude_em_ev is True, excluding English/Eng subject if
+      rules.class8_exclude_english_subject is True, with salary >= class8_min_salary
+      or missing/negotiable.
     """
+    section_is_em = "[SECTION_EM]" in text
+    text = _strip_internal_tags(text)
+
     rules = config.get("rules", {})
     allow_ict = bool(rules.get("allow_ict_any_class", True))
     ict_only_strict = bool(rules.get("ict_only_strict", False))
     allow_class8 = bool(rules.get("allow_class8_math_science", True))
     class8_min_salary = int(rules.get("class8_min_salary", 5000))
     include_missing_sal = bool(rules.get("class8_include_if_salary_missing", True))
+    class8_exclude_em_ev = bool(rules.get("class8_exclude_em_ev", False))
+    class8_exclude_eng = bool(rules.get("class8_exclude_english_subject", False))
     exclude_female = bool(rules.get("exclude_female_only", True))
 
     norm_text = normalize_text(text)
@@ -789,22 +852,25 @@ def evaluate_post(
     has_c8_math_sci = False
     c8_tags: list[str] = []
     if allow_class8 and is_c8:
-        subj_raw = _extract_subject_focus(no_neg_raw)
-        has_math = (not math_negated) and (_MATH_KW_RE.search(subj_raw) is not None)
-        has_sci = (not science_negated) and (_SCIENCE_KW_RE.search(subj_raw) is not None)
-        has_all = _ALL_SUB_KW_RE.search(subj_raw) is not None
-        if has_all and math_negated and science_negated:
-            has_all = False
+        em_ev_blocked = class8_exclude_em_ev and is_english_medium_or_version(text, section_is_em=section_is_em)
+        eng_sub_blocked = class8_exclude_eng and _has_english_subject(no_neg_raw)
+        if not em_ev_blocked and not eng_sub_blocked:
+            subj_raw = _extract_subject_focus(no_neg_raw)
+            has_math = (not math_negated) and (_MATH_KW_RE.search(subj_raw) is not None)
+            has_sci = (not science_negated) and (_SCIENCE_KW_RE.search(subj_raw) is not None)
+            has_all = _ALL_SUB_KW_RE.search(subj_raw) is not None
+            if has_all and math_negated and science_negated:
+                has_all = False
 
-        if has_math or has_sci or has_all or has_ict:
-            has_c8_math_sci = True
-            c8_tags.append("Class 8")
-            if has_math:
-                c8_tags.append("Math")
-            if has_sci:
-                c8_tags.append("Science")
-            if has_all and not (has_math or has_sci):
-                c8_tags.append("All Sub")
+            if has_math or has_sci or has_all or has_ict:
+                has_c8_math_sci = True
+                c8_tags.append("Class 8")
+                if has_math:
+                    c8_tags.append("Math")
+                if has_sci:
+                    c8_tags.append("Science")
+                if has_all and not (has_math or has_sci):
+                    c8_tags.append("All Sub")
 
     # 7. Apply track decision + Class 8 salary gate
     qualifies = ict_track_ok or has_c8_math_sci

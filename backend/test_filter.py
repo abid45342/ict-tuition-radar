@@ -6,6 +6,7 @@ import json
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -51,7 +52,7 @@ class FilterTests(unittest.TestCase):
         self.assertTrue(match_keyword(normalize_text("পড়াতে চাই"), "পড়াতে"))
 
     def test_nfkc_normalizes_bold_unicode_fonts(self) -> None:
-        bold = "1. 🔵 মিরপুর (𝑴𝒂𝒍𝒆) — 𝗦𝗧𝗗-𝟴, Physics, Chemistry — 4D — Nego."
+        bold = "1. 🔵 মিরপুর (𝑴𝒂𝒍𝒆) — 𝗦𝗧𝗗-𝟴, Physics, Chemistry, BM — 4D — Nego."
         ok, tags = evaluate_post(bold, CONFIG, tuition_only_group=True)
         self.assertTrue(ok)
         self.assertIn("Class 8", tags)
@@ -103,9 +104,36 @@ class FilterTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("Class 8", tags)
 
-        # Class 8 range 4k-5k has max 5k -> KEEP
+        # Class 8 range 4k-5k has max 5k -> KEEP (BM)
         ok, _ = evaluate_post(
-            "Male Tutor | Class 8 (EV) | Math, Science | 4k-5k", CONFIG
+            "Male Tutor | Class 8 (BM) | Math, Science | 4k-5k", CONFIG
+        )
+        self.assertTrue(ok)
+
+        # Class 8 EM / EV / Cambridge / Edexcel / Math B -> REJECT
+        for em_ev_post in (
+            "Male Tutor | Class 8 (EV) | Math, Science | 6k",
+            "Male Tutor | Grade 8 (EM) | Physics & Chemistry | 7k",
+            "Male Tutor | STD 8 cambrige science All | 8000",
+            "Male Tutor | STD 8 Edexell Physics+Chemistry | 8000",
+            "Male Tutor | Class 8 | Math B+pure math | 8000",
+            "Male Tutor | Class 8 (BM) | Math, Science, 6k [SECTION_EM]",
+        ):
+            ok, _ = evaluate_post(em_ev_post, CONFIG)
+            self.assertFalse(ok, f"Should reject Class 8 EM/EV: {em_ev_post}")
+
+        # Class 8 with English / Eng subject -> REJECT
+        for eng_post in (
+            "Male Tutor | Class 8 (BM) | Eng, Math | 6k",
+            "Male Tutor | Class 8 (BM) | Math, Science, English | 5.5k",
+            "Male Tutor | Class 8 (BM) | গণিত, বিজ্ঞান, ইংরেজি | 6k",
+        ):
+            ok, _ = evaluate_post(eng_post, CONFIG)
+            self.assertFalse(ok, f"Should reject Class 8 with English/Eng subject: {eng_post}")
+
+        # Class 8 BM Math/Science with English Dept tutor background -> KEEP!
+        ok, _ = evaluate_post(
+            "Male (DU English Dept) | Class 8 (BM) | Sub: Math, Science | 6k", CONFIG
         )
         self.assertTrue(ok)
 
@@ -198,7 +226,7 @@ class FilterTests(unittest.TestCase):
             "\n"
             "35 টা টিউশন 🟢 Male Tutor জন্য\n"
             "🟢 #খিলগাঁও | Code- DH-2001 | Cls- 8 (BM) → English | D- 3 | Tk– 5k\n"
-            "🟢 #বনশ্রী | Code- DH-2002 | Cls- 8 (EV) → Math, Science | D- 4 | Tk– 7k\n"
+            "🟢 #বনশ্রী | Code- DH-2002 | Cls- 8 (BM) → Math, Science | D- 4 | Tk– 7k\n"
             "🟢 #মালিবাগ | Code- DH-2003 | Cls- 11 (BM) → ICT | D- 3 | Tk– 4k\n"
         )
         items = extract_tuition_items(bulk_post)
@@ -301,6 +329,21 @@ class FilterTests(unittest.TestCase):
                     self.assertEqual(rc3, 0)
                     payload3 = json.loads(docs_feed.read_text(encoding="utf-8"))
                     self.assertEqual(payload3["totalPosts"], 2)
+
+    def test_compute_since_cutoff_window(self) -> None:
+        now = datetime(2026, 12, 25, 9, 0, 0, tzinfo=timezone.utc)
+        # Normal 4-hour gap (11 AM -> 3 PM BDT): applies 15-min overlap buffer
+        cutoff = monitor.compute_since_cutoff("2026-12-25T05:00:00Z", now_dt=now)
+        self.assertEqual(cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"), "2026-12-25T04:45:00Z")
+        # Overnight 13-hour gap (10 PM -> 11 AM BDT)
+        cutoff_night = monitor.compute_since_cutoff("2026-12-24T20:00:00Z", now_dt=now)
+        self.assertEqual(cutoff_night.strftime("%Y-%m-%dT%H:%M:%SZ"), "2026-12-24T19:45:00Z")
+        # Clamped to max 24h if stale
+        cutoff_stale = monitor.compute_since_cutoff("2026-12-20T00:00:00Z", now_dt=now)
+        self.assertEqual(cutoff_stale.strftime("%Y-%m-%dT%H:%M:%SZ"), "2026-12-24T09:00:00Z")
+        # Clamped to min 1h if just ran
+        cutoff_recent = monitor.compute_since_cutoff("2026-12-25T08:50:00Z", now_dt=now)
+        self.assertEqual(cutoff_recent.strftime("%Y-%m-%dT%H:%M:%SZ"), "2026-12-25T08:00:00Z")
 
     def test_default_public_groups_exported_in_feed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
