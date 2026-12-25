@@ -154,11 +154,30 @@ class FilterTests(unittest.TestCase):
         )
         self.assertFalse(ok)
 
-        # Non-Class-8 ICT under 5k -> still KEEP
-        ok, _ = evaluate_post(
-            "Male Tutor | Class 11 | ICT, English | 4k", CONFIG
+        # Non-Class-8 ICT-only -> KEEP
+        ok, tags = evaluate_post(
+            "Male Tutor | Class 11 | Bangla | Sub: ICT | 4k", CONFIG
         )
         self.assertTrue(ok)
+        self.assertIn("ICT Only", tags)
+
+        # Pure ICT pipe-delimited (medium column Bangla must NOT reject ICT-only)
+        ok, _ = evaluate_post(
+            "📌 34999 | Mirpur | Male Tutor | Class 11 | Bangla | ICT | 3d | 4k",
+            CONFIG,
+        )
+        self.assertTrue(ok)
+
+        # Non-Class-8 mixed ICT + other subjects -> REJECT when ict_only_strict is True
+        for mixed in (
+            "Male Tutor | Class 11 | ICT, English | 4k",
+            "Male Tutor | Class 12 | Sub: H.Math, ICT | 5k",
+            "Male Tutor | Class 10 | Sub: Math, Physics, ICT | 6k",
+            "Male Tutor | Class 6 | Bangla, BGS, ICT | 5k",
+            "Male Tutor | Class 12 | Bangla | English, Biology, ICT | 3-4d | Nego",
+        ):
+            ok, _ = evaluate_post(mixed, CONFIG)
+            self.assertFalse(ok, f"Should reject mixed non-Class-8 ICT: {mixed}")
 
         # Salary extractor ignores phone numbers
         self.assertEqual(

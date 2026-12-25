@@ -341,6 +341,7 @@
   },
   "rules": {
     "allow_ict_any_class": true,
+    "ict_only_strict": true,
     "allow_class8_math_science": true,
     "class8_min_salary": 5000,
     "class8_include_if_salary_missing": true,

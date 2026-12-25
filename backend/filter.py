@@ -166,6 +166,22 @@ _ALL_SUB_KW_RE = re.compile(
     re.I,
 )
 
+# Non-ICT subjects used when rules.ict_only_strict is True
+_NON_ICT_SUBJECT_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"math|maths|mathematics|g\.?\s*math|h\.?\s*math|general\s*math|higher\s*math|ad\.?\s*math|add\.?\s*math|pure\s*math|"
+    r"physics|phy|chemistry|chem|che|biology|bio|science|sci|gen\.?\s*sci|general\s*science|"
+    r"english|eng|bangla|ban|bgs|social|religion|islam|religious|somaj|sociology|civics|"
+    r"history|geography|geo|logic|economics|eco|accounting|account|acc|finance|fin|"
+    r"management|stat|statistics|commerce|business|bs|arts|group\s*subjects?|others?|"
+    r"all\s*subjects?|all\s*sub|all"
+    r")(?![a-z0-9])|"
+    r"(?:গণিত|ম্যাথ|উচ্চতর\s*গণিত|সাধারণ\s*গণিত|পদার্থ|রসায়ন|রসায়ন|জীববিজ্ঞান|বিজ্ঞান|"
+    r"ইংরেজি|বাংলা|সমাজ|ধর্ম|ইতিহাস|ভূগোল|যুক্তিবিদ্যা|অর্থনীতি|হিসাববিজ্ঞান|পৌরনীতি|"
+    r"সব\s*বিষয়|সব\s*বিষয়|সকল\s*বিষয়|সকল\s*বিষয়|অল\s*সাবজেক্ট|অন্যান্য)",
+    re.I,
+)
+
 # Salary extraction patterns
 _LABELED_SALARY_RE = re.compile(
     r"(?:salary|sal|payment|honorarium|বেতন|সম্মানী|সম্মানি)[\s:.\-–—=*→➜]*([^\n|,;●]+)",
@@ -414,6 +430,50 @@ def _extract_subject_focus(text: str) -> str:
     for pat in _NON_SUBJECT_NOISE_RES:
         cleaned = pat.sub(" ", cleaned)
     return cleaned
+
+
+def _extract_ict_subject_segment(text: str, ict_list: list[str]) -> str:
+    """Extract the subject clause for strict ICT-only verification."""
+    s = to_nfkc(text)
+    explicit = re.findall(
+        r"(?:\bsubjects?|\bsub|বিষয়|বিষয়)\s*[:\-–—=*→➜]+\s*([^\n|●;]+)",
+        s,
+        re.I,
+    )
+    if explicit:
+        seg = " ; ".join(explicit)
+    elif "|" in s or "●" in s:
+        parts = [p.strip() for p in re.split(r"[|●]", s) if p.strip()]
+        ict_parts = [
+            p
+            for p in parts
+            if any(match_keyword(normalize_text(p), kw) for kw in ict_list)
+            and not re.match(r"^(?:✅|📌|🔴|🟢|🔵)?\s*#?\s*(?:area|location|এলাকা)\b", p, re.I)
+            and not re.search(r"\b(?:expert|experienced|teacher|tutor)\s+(?:wanted|needed)\b", p, re.I)
+        ]
+        if ict_parts:
+            seg = " ; ".join(ict_parts)
+        else:
+            seg = _extract_subject_focus(s)
+    else:
+        seg = _extract_subject_focus(s)
+
+    # Strip medium/group/noise markers so "English Version" or "Bangla Medium" don't fail ICT-only check
+    seg = re.sub(r"\b(?:english|bangla)\s*(?:version|medium)\b", " ", seg, flags=re.I)
+    seg = re.sub(r"\b(?:nc|bm|ev|em|bv)\b", " ", seg, flags=re.I)
+    seg = re.sub(r"\(\s*(?:science|arts|commerce|male|female|bm|ev|em|bv)\s*\)", " ", seg, flags=re.I)
+    for pat in _NON_SUBJECT_NOISE_RES:
+        seg = pat.sub(" ", seg)
+    return seg
+
+
+def is_strict_ict_only(no_neg_raw: str, ict_list: list[str]) -> bool:
+    """Return True if the listing asks for ICT only (no Math/Science/English/other subjects)."""
+    seg = _extract_ict_subject_segment(no_neg_raw, ict_list)
+    seg_norm = normalize_text(seg)
+    if not any(match_keyword(seg_norm, kw) for kw in ict_list):
+        return False
+    return _NON_ICT_SUBJECT_RE.search(seg) is None
 
 
 def _is_plural_section_header(line: str) -> bool:
@@ -682,6 +742,7 @@ def evaluate_post(
     """
     rules = config.get("rules", {})
     allow_ict = bool(rules.get("allow_ict_any_class", True))
+    ict_only_strict = bool(rules.get("ict_only_strict", False))
     allow_class8 = bool(rules.get("allow_class8_math_science", True))
     class8_min_salary = int(rules.get("class8_min_salary", 5000))
     include_missing_sal = bool(rules.get("class8_include_if_salary_missing", True))
@@ -714,9 +775,14 @@ def evaluate_post(
     no_neg_raw, math_negated, science_negated = _strip_negations(to_nfkc(text))
     no_neg_norm = normalize_text(no_neg_raw)
 
-    # 5. ICT match
+    # 5. ICT match (optionally strict ICT-only for non-Class-8 posts)
     matched_ict = [kw for kw in ict_list if match_keyword(no_neg_norm, kw)]
     has_ict = bool(matched_ict)
+    ict_track_ok = (
+        allow_ict
+        and has_ict
+        and (not ict_only_strict or is_strict_ict_only(no_neg_raw, ict_list))
+    )
 
     # 6. Class 8 Math/Science match
     is_c8 = is_class_8_item(text)
@@ -741,7 +807,7 @@ def evaluate_post(
                 c8_tags.append("All Sub")
 
     # 7. Apply track decision + Class 8 salary gate
-    qualifies = (allow_ict and has_ict) or has_c8_math_sci
+    qualifies = ict_track_ok or has_c8_math_sci
     if not qualifies:
         return False, []
 
@@ -757,6 +823,8 @@ def evaluate_post(
     tags: list[str] = []
     seen_tag: set[str] = set()
     extras: list[str] = []
+    if ict_track_ok and not is_c8:
+        extras.append("ICT Only")
     if is_c8 and hi_sal is not None:
         extras.append(f"Salary {hi_sal // 1000}k" if hi_sal % 1000 == 0 else f"৳{hi_sal}")
     elif is_c8 and hi_sal is None:
