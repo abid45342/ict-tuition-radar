@@ -25,10 +25,18 @@ ROOT_DIR = SCRIPT_DIR.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from filter import evaluate_post, make_post_id  # noqa: E402
+from filter import (  # noqa: E402
+    evaluate_post,
+    extract_tuition_items,
+    make_code_signature,
+    make_item_fingerprint,
+    make_item_id,
+    make_post_id,
+)
 
 CONFIG_PATH = ROOT_DIR / "config" / "groups.json"
 SEEN_PATH = ROOT_DIR / "data" / "seen_ids.json"
+SEEN_FINGERPRINTS_PATH = ROOT_DIR / "data" / "seen_fingerprints.json"
 DATA_FEED_PATH = ROOT_DIR / "data" / "feed.json"
 DOCS_FEED_PATH = ROOT_DIR / "docs" / "feed.json"
 SAMPLE_PATH = SCRIPT_DIR / "sample_apify_response.json"
@@ -37,6 +45,7 @@ APIFY_ACTOR_URL = (
     "run-sync-get-dataset-items"
 )
 MAX_SEEN_IDS = 1000
+MAX_SEEN_FINGERPRINTS = 2500
 
 
 def utc_now_iso() -> str:
@@ -228,10 +237,28 @@ def run_monitor(dry_run: bool = False) -> int:
         seen_list = []
     seen_set = set(str(x) for x in seen_list)
 
+    rules = config.get("rules", {})
+    dedupe_cross = bool(rules.get("dedupe_cross_posts", True))
+    split_preferred = bool(rules.get("extract_preferred_lines_only", True))
+
+    seen_fp_list: list[str] = read_json(SEEN_FINGERPRINTS_PATH, [])
+    if not isinstance(seen_fp_list, list):
+        seen_fp_list = []
+    seen_fp_set = set(str(x) for x in seen_fp_list)
+
     existing_feed = read_json(DATA_FEED_PATH, {"posts": []})
     existing_posts: list[dict[str, Any]] = (
         existing_feed.get("posts", []) if isinstance(existing_feed, dict) else []
     )
+    # Seed in-memory cross-post dedupe set from current feed so cross-posts are never repeated
+    if dedupe_cross:
+        for ep in existing_posts:
+            ep_text = str(ep.get("text") or "")
+            if ep_text:
+                seen_fp_set.add(make_item_fingerprint(ep_text))
+                cs = make_code_signature(ep_text)
+                if cs:
+                    seen_fp_set.add(cs)
 
     public_groups: list[dict[str, Any]] = [
         g
@@ -266,6 +293,8 @@ def run_monitor(dry_run: bool = False) -> int:
     print(f"[info] Inspecting {len(raw_posts)} fetched post(s)...")
     new_matches: list[dict[str, Any]] = []
     new_seen_ids: list[str] = []
+    new_fingerprints: list[str] = []
+    cross_post_dupes = 0
 
     for raw in raw_posts:
         if not isinstance(raw, dict):
@@ -277,36 +306,65 @@ def run_monitor(dry_run: bool = False) -> int:
 
         group_meta = group_lookup.get(normalize_group_url(group_url), {})
         tuition_only = bool(group_meta.get("tuition_only_group", True))
-        text = extract_post_text(raw)
-        is_match, matched_keywords = evaluate_post(text, config, tuition_only_group=tuition_only)
+        raw_text = extract_post_text(raw)
 
-        # Mark non-matching posts seen too so we skip them efficiently next run
+        # Mark raw FB post ID seen so we skip re-fetching/re-parsing it next run
         seen_set.add(post_id)
         new_seen_ids.append(post_id)
 
-        if not is_match:
-            continue
+        if split_preferred:
+            items = extract_tuition_items(raw_text)
+        else:
+            items = [(raw_text, None)] if raw_text else []
 
+        is_split = len(items) > 1
         group_name = (
             group_meta.get("name")
             or str(raw.get("groupName") or raw.get("groupTitle") or "").strip()
             or "Facebook Public Group"
         )
         post_url = str(raw.get("url") or raw.get("postUrl") or group_url or "").strip()
-        new_matches.append(
-            {
-                "id": post_id,
-                "groupName": group_name,
-                "groupUrl": group_url,
-                "text": text,
-                "url": post_url,
-                "publishedAt": extract_published_at(raw),
-                "matchedKeywords": matched_keywords,
-                "source": "dry_run" if dry_run else "public_group",
-            }
-        )
+        published_at = extract_published_at(raw)
 
-    print(f"[info] Matched {len(new_matches)} new ICT tuition post(s).")
+        for item_text, section_gender in items:
+            is_match, matched_keywords = evaluate_post(
+                item_text,
+                config,
+                tuition_only_group=tuition_only,
+                section_gender=section_gender,
+            )
+            if not is_match:
+                continue
+
+            fp = make_item_fingerprint(item_text)
+            code_sig = make_code_signature(item_text)
+            if dedupe_cross and (fp in seen_fp_set or (code_sig and code_sig in seen_fp_set)):
+                cross_post_dupes += 1
+                continue
+
+            seen_fp_set.add(fp)
+            new_fingerprints.append(fp)
+            if code_sig:
+                seen_fp_set.add(code_sig)
+                new_fingerprints.append(code_sig)
+
+            new_matches.append(
+                {
+                    "id": make_item_id(post_id, fp, is_split),
+                    "groupName": group_name,
+                    "groupUrl": group_url,
+                    "text": item_text,
+                    "url": post_url,
+                    "publishedAt": published_at,
+                    "matchedKeywords": matched_keywords,
+                    "source": "dry_run" if dry_run else "public_group",
+                }
+            )
+
+    print(
+        f"[info] Matched {len(new_matches)} new unique tuition item(s) "
+        f"(cross-post dupes skipped: {cross_post_dupes})."
+    )
 
     # Merge newest first and deduplicate by ID
     merged_posts: list[dict[str, Any]] = []
@@ -321,9 +379,11 @@ def run_monitor(dry_run: bool = False) -> int:
             break
 
     updated_seen = (seen_list + new_seen_ids)[-MAX_SEEN_IDS:]
+    updated_fps = (seen_fp_list + new_fingerprints)[-MAX_SEEN_FINGERPRINTS:]
     feed_payload = build_feed_payload(merged_posts, config)
 
     write_json(SEEN_PATH, updated_seen)
+    write_json(SEEN_FINGERPRINTS_PATH, updated_fps)
     write_json(DATA_FEED_PATH, feed_payload)
     write_json(DOCS_FEED_PATH, feed_payload)
 

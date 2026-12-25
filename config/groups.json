@@ -320,12 +320,33 @@
     "exclude": [
       "টিউশন খুঁজছি",
       "টিউশনি খুঁজছি",
+      "টিউশন প্রয়োজন",
+      "টিউশন প্রয়োজন",
+      "টিউশনি প্রয়োজন",
+      "টিউশনি প্রয়োজন",
+      "টিউশন চাই",
+      "টিউশনি চাই",
       "আমি পড়াতে চাই",
       "আমি পড়াতে চাই",
+      "পড়াতে পারবো",
+      "পড়াতে পারবো",
+      "পড়াতে পারব",
+      "পড়াতে পারব",
       "tutor available",
       "available for tuition",
-      "need a tuition"
+      "need a tuition",
+      "looking for tuition",
+      "i am available to teach"
     ]
+  },
+  "rules": {
+    "allow_ict_any_class": true,
+    "allow_class8_math_science": true,
+    "class8_min_salary": 5000,
+    "class8_include_if_salary_missing": true,
+    "exclude_female_only": true,
+    "dedupe_cross_posts": true,
+    "extract_preferred_lines_only": true
   },
   "max_posts_per_group": 15,
   "max_feed_items": 100

@@ -1,4 +1,4 @@
-"""Unit tests for backend/filter.py and backend/monitor.py dry-run."""
+"""Unit tests for backend/filter.py and backend/monitor.py."""
 
 from __future__ import annotations
 
@@ -14,7 +14,17 @@ ROOT_DIR = BACKEND_DIR.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from filter import evaluate_post, make_post_id, match_keyword, normalize_text  # noqa: E402
+from filter import (  # noqa: E402
+    evaluate_post,
+    extract_salary_bdt,
+    extract_tuition_items,
+    is_class_8_item,
+    is_female_only,
+    make_item_fingerprint,
+    make_post_id,
+    match_keyword,
+    normalize_text,
+)
 import monitor  # noqa: E402
 
 
@@ -32,7 +42,6 @@ class FilterTests(unittest.TestCase):
         self.assertIn("ict", [k.lower() for k in kws])
 
     def test_positive_bangla_ict_and_nukta_normalization(self) -> None:
-        # Uses precomposed ড় (U+09DC) vs decomposed ড় (U+09A1 + U+09BC)
         text = "একাদশ শ্রেণির জন্য বাসায় গিয়ে পড়াতে আইসিটি শিক্ষক দরকার।"
         ok, kws = evaluate_post(text, CONFIG, tuition_only_group=False)
         self.assertTrue(ok)
@@ -41,13 +50,20 @@ class FilterTests(unittest.TestCase):
         self.assertEqual(normalize_text("\u09dc"), normalize_text("\u09a1\u09bc"))
         self.assertTrue(match_keyword(normalize_text("পড়াতে চাই"), "পড়াতে"))
 
+    def test_nfkc_normalizes_bold_unicode_fonts(self) -> None:
+        bold = "1. 🔵 মিরপুর (𝑴𝒂𝒍𝒆) — 𝗦𝗧𝗗-𝟴, Physics, Chemistry — 4D — Nego."
+        ok, tags = evaluate_post(bold, CONFIG, tuition_only_group=True)
+        self.assertTrue(ok)
+        self.assertIn("Class 8", tags)
+        self.assertIn("Science", tags)
+
     def test_ascii_word_boundary_prevents_false_positives(self) -> None:
         text = "Strict tutor needed in Gazipur district. Send picture and prediction notes."
         ok, kws = evaluate_post(text, CONFIG, tuition_only_group=True)
         self.assertFalse(ok)
         self.assertEqual(kws, [])
 
-    def test_non_ict_tuition_rejected(self) -> None:
+    def test_non_ict_non_class8_rejected(self) -> None:
         ok, _ = evaluate_post(
             "Urgent Math and Physics tutor needed for HSC student.",
             CONFIG,
@@ -56,12 +72,155 @@ class FilterTests(unittest.TestCase):
         self.assertFalse(ok)
 
     def test_tutor_self_promo_excluded(self) -> None:
-        ok, _ = evaluate_post(
+        for txt in (
             "আমি HSC ICT পড়াতে চাই, টিউশন খুঁজছি।",
-            CONFIG,
-            tuition_only_group=True,
+            "জানুয়ারি থেকে আমার টিউশন প্রয়োজন। ক্লাস ৬-৮ বিজ্ঞান, ICT পড়াতে পারবো।",
+        ):
+            ok, _ = evaluate_post(txt, CONFIG, tuition_only_group=True)
+            self.assertFalse(ok, f"Should exclude self-promo: {txt}")
+
+    def test_female_only_excluded_but_male_and_mixed_allowed(self) -> None:
+        self.assertTrue(is_female_only("Female Tutor Needed. Class 11, ICT."))
+        self.assertTrue(is_female_only("Wanted Teacher: Famele\nSubject: ICT"))
+        self.assertTrue(is_female_only("শিক্ষক: মহিলা (ইংলিশ মিডিয়াম)"))
+        self.assertTrue(is_female_only("Class 8, Math, Science, 6k", section_gender="female"))
+
+        # Allowed: Male / Male-Female / Male tutor for female student
+        self.assertFalse(is_female_only("Male/Female Tutor Needed. Class 8 Math 6k"))
+        self.assertFalse(is_female_only("EV expert Male/Lady tutor need! Class 8 Sci 6k"))
+        self.assertFalse(
+            is_female_only("Male Tutor Wanted\nNumber of Students: 1 (Female)\nSubject: ICT")
+        )
+        self.assertFalse(
+            is_female_only("Class-11 (BM+মেয়ে) -> ICT\nMale Tutor Needed")
+        )
+
+    def test_class8_rules_subject_and_salary(self) -> None:
+        # Class 8 Math/Science >= 5k -> KEEP
+        ok, tags = evaluate_post(
+            "Male Tutor | Class 8 (BM) | Math, Science | 5k", CONFIG
+        )
+        self.assertTrue(ok)
+        self.assertIn("Class 8", tags)
+
+        # Class 8 range 4k-5k has max 5k -> KEEP
+        ok, _ = evaluate_post(
+            "Male Tutor | Class 8 (EV) | Math, Science | 4k-5k", CONFIG
+        )
+        self.assertTrue(ok)
+
+        # Class 8 salary < 5k -> REJECT
+        ok, _ = evaluate_post(
+            "Male Tutor | Class 8 (BM) | Math, Science | 4k", CONFIG
         )
         self.assertFalse(ok)
+        ok, _ = evaluate_post(
+            "Male Tutor | Class 8 (BM) | Math, ICT, Science | 4.5k", CONFIG
+        )
+        self.assertFalse(ok)
+
+        # Class 8 salary missing / negotiable -> KEEP
+        ok, _ = evaluate_post(
+            "Male Tutor | STD-8 | Physics, Chemistry | Nego.", CONFIG
+        )
+        self.assertTrue(ok)
+        ok, _ = evaluate_post(
+            "Male Tutor | Class 8 | Math & Science | 3 days/week", CONFIG
+        )
+        self.assertTrue(ok)
+
+        # Class 8 English-only -> REJECT even if >= 5k
+        ok, _ = evaluate_post(
+            "Male Tutor | Class 8 | English | 5k", CONFIG
+        )
+        self.assertFalse(ok)
+
+        # Class 8 Social Science (not real science!) -> REJECT
+        ok, _ = evaluate_post(
+            "Male Tutor | Class 8 | Bangla, Social Science, Religion | 6k", CONFIG
+        )
+        self.assertFalse(ok)
+
+        # Tutor Science background with English-only subject -> REJECT
+        ok, _ = evaluate_post(
+            "Male (DU Science DPT) | Class 8 (BM) | Subject: English | 6k", CONFIG
+        )
+        self.assertFalse(ok)
+
+        # Negated subjects ("without Math, Science, ICT") -> REJECT
+        ok, _ = evaluate_post(
+            "Male Tutor | Class 6 | Bangla | All without Math, Science, ICT | 5k",
+            CONFIG,
+        )
+        self.assertFalse(ok)
+
+        # Non-Class-8 ICT under 5k -> still KEEP
+        ok, _ = evaluate_post(
+            "Male Tutor | Class 11 | ICT, English | 4k", CONFIG
+        )
+        self.assertTrue(ok)
+
+        # Salary extractor ignores phone numbers
+        self.assertEqual(
+            extract_salary_bdt("Class 8 Math Nego. WhatsApp: 01715581458"), (None, None)
+        )
+        self.assertEqual(extract_salary_bdt("16,000tk/4D"), (16000, 16000))
+        self.assertEqual(extract_salary_bdt("Salary: ৳5,500"), (5500, 5500))
+        self.assertEqual(extract_salary_bdt("4D/8k"), (8000, 8000))
+        self.assertTrue(is_class_8_item("শ্রেণি: ৮ম, গণিত, ৬০০০ টাকা"))
+        self.assertFalse(is_class_8_item("Class 6-8 all subjects"))
+
+    def test_bulk_post_splits_only_preferred_lines_and_respects_section_gender(self) -> None:
+        bulk_post = (
+            "20 টা টিউশন 🔴 Female Tutor জন্য\n"
+            "WhatsApp: 01700112233\n"
+            "🔴 #পল্লবী | Code- DH-1097 | Cls- 8 (EV) → All Subjects | D- 4 | Tk– 6k\n"
+            "🔴 #উত্তরা | Code- DH-1098 | Cls- 11 (BM) → ICT | D- 3 | Tk– 5k\n"
+            "\n"
+            "35 টা টিউশন 🟢 Male Tutor জন্য\n"
+            "🟢 #খিলগাঁও | Code- DH-2001 | Cls- 8 (BM) → English | D- 3 | Tk– 5k\n"
+            "🟢 #বনশ্রী | Code- DH-2002 | Cls- 8 (EV) → Math, Science | D- 4 | Tk– 7k\n"
+            "🟢 #মালিবাগ | Code- DH-2003 | Cls- 11 (BM) → ICT | D- 3 | Tk– 4k\n"
+        )
+        items = extract_tuition_items(bulk_post)
+        kept = [
+            txt
+            for txt, sg in items
+            if evaluate_post(txt, CONFIG, tuition_only_group=True, section_gender=sg)[0]
+        ]
+        self.assertEqual(len(kept), 2)
+        self.assertIn("DH-2002", kept[0])
+        self.assertIn("01700112233", kept[0])
+        self.assertIn("DH-2003", kept[1])
+
+    def test_numbered_high_salary_post_splits_female_from_male(self) -> None:
+        post = (
+            "16. 📚 EM Background Female Tutor Wanted – 📍 কাফরুল, মিরপুর\n"
+            "Class :➜ Std 6\n"
+            "Subject :➜ Math, Science & ICT\n"
+            "Teacher :➜ Female\n"
+            "Salary :➜ 7,000 BDT\n"
+            "Tuition ID :➜ 765\n"
+            "17. 📚 Male Tutor Wanted – 📍 মিরপুর ১২\n"
+            "Class :➜ Class 9\n"
+            "Subject :➜ General Math\n"
+            "Teacher :➜ Male\n"
+            "Salary :➜ 5,000 BDT\n"
+            "Tuition ID :➜ 735\n"
+        )
+        items = extract_tuition_items(post)
+        self.assertEqual(len(items), 2)
+        kept = [
+            txt
+            for txt, sg in items
+            if evaluate_post(txt, CONFIG, tuition_only_group=True, section_gender=sg)[0]
+        ]
+        self.assertEqual(kept, [])
+
+    def test_cross_post_fingerprint_ignores_formatting(self) -> None:
+        a = "**👉Tuition 24Dec3606-26: Class 11**\nSubject: ICT\nSalary: 5k\nWhatsApp: 01711111111"
+        b = "👉Tuition 24Dec3606-26: Class 11 Subject: ICT Salary: 5k Inbox: 01822222222"
+        self.assertEqual(make_item_fingerprint(a), make_item_fingerprint(b))
 
     def test_make_post_id_stable(self) -> None:
         id1 = make_post_id({"id": "555"}, "https://fb.com/groups/x")
@@ -78,14 +237,16 @@ class FilterTests(unittest.TestCase):
         )
         self.assertEqual(id_url_a, id_url_b)
 
-    def test_monitor_dry_run_and_deduplication(self) -> None:
+    def test_monitor_dry_run_and_cross_post_deduplication(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             seen_path = tmp_path / "seen_ids.json"
+            fp_path = tmp_path / "seen_fingerprints.json"
             data_feed = tmp_path / "data_feed.json"
             docs_feed = tmp_path / "docs_feed.json"
             with (
                 mock.patch.object(monitor, "SEEN_PATH", seen_path),
+                mock.patch.object(monitor, "SEEN_FINGERPRINTS_PATH", fp_path),
                 mock.patch.object(monitor, "DATA_FEED_PATH", data_feed),
                 mock.patch.object(monitor, "DOCS_FEED_PATH", docs_feed),
             ):
@@ -103,14 +264,35 @@ class FilterTests(unittest.TestCase):
                 payload2 = json.loads(docs_feed.read_text(encoding="utf-8"))
                 self.assertEqual(payload2["totalPosts"], 2)
 
+                # Same post text under a brand new FB post ID (cross-post) must be skipped
+                cross_posts = [
+                    {
+                        "id": "999999",
+                        "groupName": "Another Group",
+                        "groupUrl": "https://www.facebook.com/groups/other",
+                        "url": "https://www.facebook.com/groups/other/posts/999999",
+                        "time": "2026-12-25T05:30:00Z",
+                        "text": "Urgent Home Tutor needed for HSC 2nd year student. Subject: ICT (HTML & C Programming). Area: Farmgate, Dhaka. 3 days/week, salary 6500 BDT.",
+                    }
+                ]
+                cross_file = tmp_path / "cross.json"
+                cross_file.write_text(json.dumps(cross_posts), encoding="utf-8")
+                with mock.patch.object(monitor, "SAMPLE_PATH", cross_file):
+                    rc3 = monitor.run_monitor(dry_run=True)
+                    self.assertEqual(rc3, 0)
+                    payload3 = json.loads(docs_feed.read_text(encoding="utf-8"))
+                    self.assertEqual(payload3["totalPosts"], 2)
+
     def test_default_public_groups_exported_in_feed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             seen_path = tmp_path / "seen_ids.json"
+            fp_path = tmp_path / "seen_fingerprints.json"
             data_feed = tmp_path / "data_feed.json"
             docs_feed = tmp_path / "docs_feed.json"
             with (
                 mock.patch.object(monitor, "SEEN_PATH", seen_path),
+                mock.patch.object(monitor, "SEEN_FINGERPRINTS_PATH", fp_path),
                 mock.patch.object(monitor, "DATA_FEED_PATH", data_feed),
                 mock.patch.object(monitor, "DOCS_FEED_PATH", docs_feed),
             ):
