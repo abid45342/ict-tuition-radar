@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
+import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -344,6 +346,120 @@ class FilterTests(unittest.TestCase):
         # Clamped to min 1h if just ran
         cutoff_recent = monitor.compute_since_cutoff("2026-12-25T08:50:00Z", now_dt=now)
         self.assertEqual(cutoff_recent.strftime("%Y-%m-%dT%H:%M:%SZ"), "2026-12-25T08:00:00Z")
+
+    def test_brightdata_normalization_and_ndjson(self) -> None:
+        ndjson = (
+            '{"post_id":"bd-777","group_name":"Banasree Tuition","input":{"url":"https://www.facebook.com/groups/376879653900412/"},'
+            '"content":"Male Tutor | Class 11 | Sub: ICT | 5k","date_posted":"2026-12-26T18:00:00.000Z",'
+            '"post_url":"https://www.facebook.com/groups/376879653900412/posts/777"}\n'
+            '{"input":{"url":"https://www.facebook.com/groups/bad/"},"error":"not found"}\n'
+        )
+        rows = monitor.parse_json_or_ndjson(ndjson)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        gurl = monitor.extract_group_url(row)
+        self.assertEqual(gurl, "https://www.facebook.com/groups/376879653900412/")
+        self.assertEqual(make_post_id(row, gurl), "fb-bd-777")
+        self.assertEqual(monitor.extract_post_text(row), "Male Tutor | Class 11 | Sub: ICT | 5k")
+        self.assertEqual(monitor.extract_published_at(row), "2026-12-26T18:00:00.000Z")
+
+        # Standard JSON array input also works
+        arr_rows = monitor.parse_json_or_ndjson(json.dumps([row]))
+        self.assertEqual(len(arr_rows), 1)
+
+    def test_resolve_provider_order_failover_and_rotate(self) -> None:
+        cfg_failover = {"scraper": {"mode": "failover", "providers": ["brightdata", "apify"]}}
+        with mock.patch.dict(os.environ, {"SCRAPER_MODE": ""}, clear=False):
+            self.assertEqual(
+                monitor.resolve_provider_order(cfg_failover, {"brightdata": True, "apify": True}),
+                ["brightdata", "apify"],
+            )
+            self.assertEqual(
+                monitor.resolve_provider_order(cfg_failover, {"brightdata": False, "apify": True}),
+                ["apify"],
+            )
+
+        cfg_rotate = {"scraper": {"mode": "rotate", "providers": ["brightdata", "apify"]}}
+        day_a = datetime(2026, 12, 26, 5, 0, tzinfo=timezone.utc)
+        day_b = datetime(2026, 12, 27, 5, 0, tzinfo=timezone.utc)
+        with mock.patch.dict(os.environ, {"SCRAPER_MODE": ""}, clear=False):
+            order_a = monitor.resolve_provider_order(
+                cfg_rotate, {"brightdata": True, "apify": True}, now_dt=day_a
+            )
+            order_b = monitor.resolve_provider_order(
+                cfg_rotate, {"brightdata": True, "apify": True}, now_dt=day_b
+            )
+            self.assertEqual(len(order_a), 2)
+            self.assertEqual(len(order_b), 2)
+            self.assertNotEqual(order_a[0], order_b[0])
+
+    def test_live_failover_brightdata_402_to_apify(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            seen_path = tmp_path / "seen_ids.json"
+            fp_path = tmp_path / "seen_fingerprints.json"
+            last_run_path = tmp_path / "last_run.json"
+            data_feed = tmp_path / "data_feed.json"
+            docs_feed = tmp_path / "docs_feed.json"
+            apify_sample = [
+                {
+                    "id": "apify-901",
+                    "groupName": "Banasree Tuition",
+                    "groupUrl": "https://www.facebook.com/groups/376879653900412/",
+                    "url": "https://www.facebook.com/groups/376879653900412/posts/901",
+                    "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "text": "Male Tutor Needed | Class 11 | Sub: ICT | Salary: 6k",
+                }
+            ]
+            err_402 = urllib.error.HTTPError(
+                "https://api.brightdata.com/datasets/v3/trigger",
+                402,
+                "Payment Required",
+                {},
+                None,
+            )
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "BRIGHTDATA_API_TOKEN": "bd-test",
+                        "APIFY_TOKEN": "ap-test",
+                        "SCRAPER_MODE": "failover",
+                    },
+                    clear=False,
+                ),
+                mock.patch.object(monitor, "SEEN_PATH", seen_path),
+                mock.patch.object(monitor, "SEEN_FINGERPRINTS_PATH", fp_path),
+                mock.patch.object(monitor, "LAST_RUN_PATH", last_run_path),
+                mock.patch.object(monitor, "DATA_FEED_PATH", data_feed),
+                mock.patch.object(monitor, "DOCS_FEED_PATH", docs_feed),
+                mock.patch.object(monitor, "fetch_brightdata_posts", side_effect=err_402) as mock_bd,
+                mock.patch.object(monitor, "fetch_apify_posts", return_value=apify_sample) as mock_ap,
+            ):
+                rc = monitor.run_monitor(dry_run=False)
+                self.assertEqual(rc, 0)
+                mock_bd.assert_called_once()
+                mock_ap.assert_called_once()
+                feed_out = json.loads(docs_feed.read_text(encoding="utf-8"))
+                self.assertEqual(feed_out["totalPosts"], 1)
+                self.assertEqual(feed_out["posts"][0]["id"], "fb-apify-901")
+                last_run = json.loads(last_run_path.read_text(encoding="utf-8"))
+                self.assertEqual(last_run["provider_used"], "apify")
+                self.assertTrue(any("402" in e for e in last_run["provider_errors"]))
+
+    def test_parse_telegram_channel_html(self) -> None:
+        sample_html = (
+            '<div class="tgme_widget_message" data-post="dhaka_tuition/123">'
+            '<div class="tgme_widget_message_text">Male Tutor Needed<br/>Class 11 | Sub: ICT | 5k</div>'
+            '<time datetime="2026-12-26T15:00:00+00:00"></time></div>'
+        )
+        posts = monitor.parse_telegram_channel_html(sample_html, "@dhaka_tuition")
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0]["id"], "tg-dhaka_tuition-123")
+        self.assertEqual(posts[0]["url"], "https://t.me/dhaka_tuition/123")
+        self.assertEqual(posts[0]["source"], "telegram_channel")
+        self.assertIn("Sub: ICT", posts[0]["text"])
+        self.assertEqual(posts[0]["publishedAt"], "2026-12-26T15:00:00+00:00")
 
     def test_default_public_groups_exported_in_feed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

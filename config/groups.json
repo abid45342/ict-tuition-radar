@@ -351,6 +351,11 @@
     "dedupe_cross_posts": true,
     "extract_preferred_lines_only": true
   },
+  "scraper": {
+    "mode": "failover",
+    "providers": ["brightdata", "apify"]
+  },
+  "telegram_channels": [],
   "max_posts_per_group": 5,
   "max_feed_items": 100
 }

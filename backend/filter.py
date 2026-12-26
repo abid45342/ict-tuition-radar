@@ -937,12 +937,17 @@ def make_item_fingerprint(item_text: str) -> str:
 
 def make_post_id(raw_post: dict[str, Any], group_url: str) -> str:
     """Create a deterministic, collision-resistant ID for deduplication."""
-    for field in ("id", "postId", "legacyId"):
+    for field in ("id", "postId", "post_id", "legacyId"):
         val = raw_post.get(field)
         if val is not None and str(val).strip():
             return f"fb-{str(val).strip()}"
 
-    url = str(raw_post.get("url") or raw_post.get("postUrl") or "").strip()
+    url = str(
+        raw_post.get("url")
+        or raw_post.get("postUrl")
+        or raw_post.get("post_url")
+        or ""
+    ).strip()
     if url:
         clean_url = url.split("?")[0].rstrip("/")
         digest = hashlib.sha256(clean_url.encode("utf-8")).hexdigest()[:16]

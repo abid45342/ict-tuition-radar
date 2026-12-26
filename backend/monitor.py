@@ -9,9 +9,12 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
+import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -46,6 +49,11 @@ APIFY_ACTOR_URL = (
     f"https://api.apify.com/v2/acts/{DEFAULT_APIFY_ACTOR_ID}/"
     "run-sync-get-dataset-items"
 )
+DEFAULT_BRIGHTDATA_DATASET_ID = "gd_lz11l67o2cb3r0lkj3"
+BRIGHTDATA_API_BASE = "https://api.brightdata.com/datasets/v3"
+BRIGHTDATA_POLL_INTERVAL_SEC = 8
+BRIGHTDATA_POLL_TIMEOUT_SEC = 240
+DEFAULT_PROVIDERS = ["brightdata", "apify"]
 MAX_SEEN_IDS = 1000
 MAX_SEEN_FINGERPRINTS = 2500
 MIN_LOOKBACK_HOURS = 1
@@ -80,7 +88,7 @@ def normalize_group_url(url: str) -> str:
 
 
 def extract_post_text(raw: dict[str, Any]) -> str:
-    for key in ("text", "message", "postText", "content"):
+    for key in ("text", "content", "message", "postText"):
         val = raw.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
@@ -88,15 +96,20 @@ def extract_post_text(raw: dict[str, Any]) -> str:
 
 
 def extract_group_url(raw: dict[str, Any]) -> str:
-    for key in ("groupUrl", "facebookUrl", "inputUrl", "pageUrl"):
+    for key in ("groupUrl", "group_url", "facebookUrl", "inputUrl", "pageUrl"):
         val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    inp = raw.get("input")
+    if isinstance(inp, dict):
+        val = inp.get("url")
         if isinstance(val, str) and val.strip():
             return val.strip()
     return ""
 
 
 def extract_published_at(raw: dict[str, Any]) -> str:
-    for key in ("time", "publishedAt", "date", "createdAt"):
+    for key in ("time", "date_posted", "publishedAt", "date", "createdAt"):
         val = raw.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
@@ -174,6 +187,200 @@ def fetch_apify_posts(
         if isinstance(raw, list):
             return raw
         return []
+
+
+def parse_json_or_ndjson(raw_text: str) -> list[dict[str, Any]]:
+    """Parse a JSON array or newline-delimited JSON response and drop error-only rows."""
+    s = raw_text.strip()
+    if not s:
+        return []
+
+    rows: list[Any]
+    try:
+        parsed = json.loads(s)
+        if isinstance(parsed, list):
+            rows = parsed
+        elif isinstance(parsed, dict):
+            rows = [parsed]
+        else:
+            rows = []
+    except json.JSONDecodeError:
+        rows = []
+        for line in s.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            rows.append(json.loads(line))
+
+    cleaned: list[dict[str, Any]] = []
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        if item.get("error") and not extract_post_text(item):
+            continue
+        cleaned.append(item)
+    return cleaned
+
+
+def _brightdata_request(url: str, token: str, payload: Any | None = None, timeout: int = 60) -> str:
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers=headers,
+        method="POST" if data is not None else "GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8")
+
+
+def fetch_brightdata_posts(
+    enabled_groups: list[dict[str, Any]],
+    max_posts_per_group: int,
+    token: str,
+    dataset_id: str = "",
+) -> list[dict[str, Any]]:
+    ds_id = dataset_id.strip() or os.environ.get("BRIGHTDATA_DATASET_ID", "").strip() or DEFAULT_BRIGHTDATA_DATASET_ID
+    trigger_url = (
+        f"{BRIGHTDATA_API_BASE}/trigger?"
+        f"dataset_id={urllib.parse.quote(ds_id)}&format=json&include_errors=true"
+    )
+    body = [
+        {"url": g["url"], "num_of_posts": max_posts_per_group}
+        for g in enabled_groups
+    ]
+    trigger_resp = json.loads(_brightdata_request(trigger_url, token, payload=body, timeout=60))
+    snapshot_id = str(trigger_resp.get("snapshot_id") or "").strip() if isinstance(trigger_resp, dict) else ""
+    if not snapshot_id:
+        raise RuntimeError(f"Bright Data trigger did not return snapshot_id: {trigger_resp}")
+
+    deadline = time.monotonic() + BRIGHTDATA_POLL_TIMEOUT_SEC
+    progress_url = f"{BRIGHTDATA_API_BASE}/progress/{urllib.parse.quote(snapshot_id)}"
+    while time.monotonic() < deadline:
+        progress = json.loads(_brightdata_request(progress_url, token, timeout=30))
+        status = str(progress.get("status") or "").lower() if isinstance(progress, dict) else ""
+        if status == "ready":
+            break
+        if status == "failed":
+            raise RuntimeError(f"Bright Data snapshot {snapshot_id} failed: {progress}")
+        time.sleep(BRIGHTDATA_POLL_INTERVAL_SEC)
+    else:
+        raise TimeoutError(f"Bright Data snapshot {snapshot_id} timed out after {BRIGHTDATA_POLL_TIMEOUT_SEC}s")
+
+    snapshot_url = f"{BRIGHTDATA_API_BASE}/snapshot/{urllib.parse.quote(snapshot_id)}?format=json"
+    raw_snapshot = _brightdata_request(snapshot_url, token, timeout=120)
+    return parse_json_or_ndjson(raw_snapshot)
+
+
+def _strip_html_to_text(fragment: str) -> str:
+    text = re.sub(r"<br\s*/?>", "\n", fragment, flags=re.I)
+    text = re.sub(r"</p\s*>", "\n", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text)
+    lines = [ln.strip() for ln in text.splitlines()]
+    return "\n".join(ln for ln in lines if ln).strip()
+
+
+def parse_telegram_channel_html(html_text: str, channel_username: str) -> list[dict[str, Any]]:
+    """Parse public Telegram channel web preview HTML (https://t.me/s/<username>)."""
+    clean_user = channel_username.strip().lstrip("@")
+    blocks = re.split(r'(?=<div[^>]+data-post=")', html_text)
+    posts: list[dict[str, Any]] = []
+    for blk in blocks:
+        m_post = re.search(r'data-post="([^"]+)"', blk)
+        if not m_post:
+            continue
+        data_post = m_post.group(1).strip()
+        m_text = re.search(
+            r'<div[^>]+class="[^"]*tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>',
+            blk,
+            re.S | re.I,
+        )
+        if not m_text:
+            continue
+        msg_text = _strip_html_to_text(m_text.group(1))
+        if not msg_text:
+            continue
+        m_time = re.search(r'<time[^>]+datetime="([^"]+)"', blk, re.I)
+        published = m_time.group(1).strip() if m_time else utc_now_iso()
+        posts.append(
+            {
+                "id": f"tg-{data_post.replace('/', '-')}",
+                "groupName": f"Telegram @{clean_user}",
+                "groupUrl": f"https://t.me/s/{clean_user}",
+                "url": f"https://t.me/{data_post}",
+                "text": msg_text,
+                "publishedAt": published,
+                "source": "telegram_channel",
+            }
+        )
+    return posts
+
+
+def fetch_telegram_channel_posts(
+    channels: list[Any],
+    max_posts_per_channel: int = 15,
+) -> list[dict[str, Any]]:
+    """Fetch recent posts from configured public Telegram channels (zero API cost)."""
+    collected: list[dict[str, Any]] = []
+    for ch in channels:
+        if isinstance(ch, dict):
+            raw_name = str(ch.get("username") or ch.get("channel") or "").strip()
+        else:
+            raw_name = str(ch).strip()
+        username = raw_name.replace("https://t.me/s/", "").replace("https://t.me/", "").strip("/@ ")
+        if not username:
+            continue
+        url = f"https://t.me/s/{urllib.parse.quote(username)}"
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; ICTTuitionRadar/1.0)"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                html_text = resp.read().decode("utf-8", errors="replace")
+            parsed = parse_telegram_channel_html(html_text, username)
+            if max_posts_per_channel > 0:
+                parsed = parsed[-max_posts_per_channel:]
+            collected.extend(parsed)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            print(f"[warn] Telegram channel @{username} fetch failed: {exc}")
+    return collected
+
+
+def resolve_provider_order(
+    config: dict[str, Any],
+    available: dict[str, bool],
+    now_dt: datetime | None = None,
+) -> list[str]:
+    """Return ordered list of available Facebook scraper providers.
+
+    In 'failover' mode (default), keeps configured priority order.
+    In 'rotate' mode, rotates starting provider daily by UTC day-of-year while
+    retaining all remaining providers as immediate same-run fallbacks.
+    """
+    scraper_cfg = config.get("scraper", {}) if isinstance(config.get("scraper"), dict) else {}
+    mode = (
+        os.environ.get("SCRAPER_MODE", "").strip().lower()
+        or str(scraper_cfg.get("mode") or "failover").strip().lower()
+    )
+    raw_providers = scraper_cfg.get("providers")
+    if isinstance(raw_providers, list) and raw_providers:
+        configured = [str(p).strip().lower() for p in raw_providers if str(p).strip()]
+    else:
+        configured = list(DEFAULT_PROVIDERS)
+
+    active = [p for p in configured if available.get(p, False)]
+    if mode == "rotate" and len(active) > 1:
+        dt = now_dt or datetime.now(timezone.utc)
+        offset = dt.timetuple().tm_yday % len(active)
+        active = active[offset:] + active[:offset]
+    return active
 
 
 def send_ntfy_alert(topic: str, post: dict[str, Any]) -> None:
@@ -327,44 +534,100 @@ def run_monitor(dry_run: bool = False) -> int:
     run_started_dt = datetime.now(timezone.utc)
     cutoff_dt = compute_since_cutoff(last_run_iso, now_dt=run_started_dt)
     cutoff_apify = cutoff_dt.strftime("%Y-%m-%dT%H:%M:%S")
+    provider_used = ""
+    provider_errors: list[str] = []
+    raw_posts: list[dict[str, Any]] = []
 
     if dry_run:
         print(f"[info] Dry run using {SAMPLE_PATH}")
-        raw_posts: list[dict[str, Any]] = read_json(SAMPLE_PATH, [])
+        raw_posts = read_json(SAMPLE_PATH, [])
+        provider_used = "dry_run"
     else:
-        token = os.environ.get("APIFY_TOKEN", "").strip()
-        if not public_groups:
-            print("[info] No enabled public_groups configured in config/groups.json. Syncing empty/existing feed.")
+        brightdata_token = os.environ.get("BRIGHTDATA_API_TOKEN", "").strip()
+        apify_token = os.environ.get("APIFY_TOKEN", "").strip()
+        telegram_channels = config.get("telegram_channels", [])
+        if not isinstance(telegram_channels, list):
+            telegram_channels = []
+        has_telegram = bool(telegram_channels)
+
+        available_providers = {
+            "brightdata": bool(brightdata_token),
+            "apify": bool(apify_token),
+        }
+        provider_order = resolve_provider_order(config, available_providers, now_dt=run_started_dt)
+
+        if not public_groups and not has_telegram:
+            print("[info] No enabled public_groups or telegram_channels configured. Keeping existing feed unchanged.")
             feed_payload = build_feed_payload(existing_posts[:max_feed_items], config)
             write_json(DATA_FEED_PATH, feed_payload)
             write_json(DOCS_FEED_PATH, feed_payload)
             return 0
-        if not token:
-            print("[info] APIFY_TOKEN is not set. Keeping existing feed unchanged.")
+
+        if not provider_order and not has_telegram:
+            print("[info] Neither BRIGHTDATA_API_TOKEN nor APIFY_TOKEN is set. Keeping existing feed unchanged.")
             feed_payload = build_feed_payload(existing_posts[:max_feed_items], config)
             write_json(DATA_FEED_PATH, feed_payload)
             write_json(DOCS_FEED_PATH, feed_payload)
             return 0
-        print(f"[info] Fetching posts newer than {cutoff_apify}Z (limit {max_posts_per_group}/group)...")
-        try:
-            raw_posts = fetch_apify_posts(
-                public_groups,
-                max_posts_per_group,
-                token,
-                only_posts_newer_than=cutoff_apify,
+
+        fb_posts: list[dict[str, Any]] = []
+        fb_succeeded = False
+        if public_groups and provider_order:
+            print(
+                f"[info] Facebook provider order: {provider_order} "
+                f"(newer than {cutoff_apify}Z, limit {max_posts_per_group}/group)..."
             )
-        except urllib.error.HTTPError as exc:
-            if exc.code == 402:
-                print(
-                    "[error] Apify returned HTTP 402 Payment Required — monthly free credit ($5) is exhausted. "
-                    "To resume: wait for your Apify monthly credit reset, update the APIFY_TOKEN secret in GitHub, "
-                    "or set a cheaper APIFY_ACTOR_ID repository variable."
-                )
-            else:
-                print(f"[error] Apify fetch failed: HTTP Error {exc.code}: {exc.reason}")
-            return 1
-        except (urllib.error.URLError, json.JSONDecodeError, TimeoutError) as exc:
-            print(f"[error] Apify fetch failed: {exc}")
+            for provider in provider_order:
+                try:
+                    if provider == "brightdata":
+                        fb_posts = fetch_brightdata_posts(
+                            public_groups,
+                            max_posts_per_group,
+                            brightdata_token,
+                        )
+                    elif provider == "apify":
+                        fb_posts = fetch_apify_posts(
+                            public_groups,
+                            max_posts_per_group,
+                            apify_token,
+                            only_posts_newer_than=cutoff_apify,
+                        )
+                    else:
+                        print(f"[warn] Unknown scraper provider skipped: {provider}")
+                        continue
+                    provider_used = provider
+                    fb_succeeded = True
+                    print(f"[info] Provider '{provider}' returned {len(fb_posts)} post(s).")
+                    break
+                except urllib.error.HTTPError as exc:
+                    if exc.code == 402:
+                        msg = (
+                            f"{provider}: HTTP 402 Payment Required — free credit exhausted "
+                            f"(failing over if another provider is available)."
+                        )
+                    else:
+                        msg = f"{provider}: HTTP Error {exc.code}: {exc.reason}"
+                    print(f"[warn] {msg}")
+                    provider_errors.append(msg)
+                except (urllib.error.URLError, json.JSONDecodeError, TimeoutError, RuntimeError) as exc:
+                    msg = f"{provider}: {exc}"
+                    print(f"[warn] {msg}")
+                    provider_errors.append(msg)
+
+        tg_posts: list[dict[str, Any]] = []
+        if has_telegram:
+            print(f"[info] Fetching {len(telegram_channels)} free public Telegram channel(s)...")
+            tg_posts = fetch_telegram_channel_posts(telegram_channels)
+            print(f"[info] Telegram returned {len(tg_posts)} post(s).")
+            if not provider_used and tg_posts:
+                provider_used = "telegram"
+
+        raw_posts = fb_posts + tg_posts
+        if public_groups and provider_order and not fb_succeeded and not tg_posts:
+            print(
+                "[error] All configured Facebook scraper providers failed and no Telegram posts were retrieved: "
+                + "; ".join(provider_errors)
+            )
             return 1
 
     print(f"[info] Inspecting {len(raw_posts)} fetched post(s)...")
@@ -397,10 +660,21 @@ def run_monitor(dry_run: bool = False) -> int:
         is_split = len(items) > 1
         group_name = (
             group_meta.get("name")
-            or str(raw.get("groupName") or raw.get("groupTitle") or "").strip()
+            or str(raw.get("groupName") or raw.get("group_name") or raw.get("groupTitle") or "").strip()
             or "Facebook Public Group"
         )
-        post_url = str(raw.get("url") or raw.get("postUrl") or group_url or "").strip()
+        post_url = str(
+            raw.get("url")
+            or raw.get("postUrl")
+            or raw.get("post_url")
+            or group_url
+            or ""
+        ).strip()
+        item_source = (
+            "dry_run"
+            if dry_run
+            else str(raw.get("source") or "public_group")
+        )
         published_at = extract_published_at(raw)
         if not dry_run:
             pub_dt = parse_iso_utc(published_at)
@@ -439,7 +713,7 @@ def run_monitor(dry_run: bool = False) -> int:
                     "url": post_url,
                     "publishedAt": published_at,
                     "matchedKeywords": matched_keywords,
-                    "source": "dry_run" if dry_run else "public_group",
+                    "source": item_source,
                 }
             )
 
@@ -474,6 +748,8 @@ def run_monitor(dry_run: bool = False) -> int:
             {
                 "last_run_at": run_started_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "only_posts_newer_than": f"{cutoff_apify}Z",
+                "provider_used": provider_used,
+                "provider_errors": provider_errors,
             },
         )
 

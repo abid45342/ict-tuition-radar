@@ -42,19 +42,39 @@
 ### ৩.২ পাবলিক গ্রুপ লিংক বসান
 - `config/groups.json` ফাইলটি এডিট করে `public_groups`-এর ভেতরে আপনার জয়েন করা পাবলিক টিউশন গ্রুপের লিংক বসান এবং `"enabled": true` করে কমিট/পুশ করুন।
 
-### ৩.৩ Apify ফ্রি টোকেন যুক্ত করুন (মাসে $5 ফ্রি ক্রেডিট)
-1. [apify.com](https://apify.com)-এ ফ্রি অ্যাকাউন্ট খুলুন।
-2. **Settings** → **API & Integrations** থেকে আপনার Personal API Token কপি করুন।
-3. GitHub রিপোজিটরির **Settings** → **Secrets and variables** → **Actions** → **New repository secret** এ যান।
+### ৩.৩ ফ্রি স্ক্র্যাপার রোটেশন/ফেইলওভার সেটআপ (Bright Data + Apify + Telegram)
+
+পুরো মাস সম্পূর্ণ ফ্রিতে চালানোর জন্য এখন **মাল্টি-প্রোভাইডার অটো-ফেইলওভার ও রোটেশন** চালু আছে।
+
+#### ক) Bright Data ফ্রি টোকেন যোগ করুন (মাসে ৫,০০০ ফ্রি ক্রেডিট — কার্ড লাগে না)
+1. [brightdata.com](https://brightdata.com)-এ একটি ফ্রি অ্যাকাউন্ট খুলুন (প্রতি মাসের ১ তারিখে **৫,০০০ ফ্রি রেকর্ড** রিসেট হয়)।
+2. ড্যাশবোর্ড থেকে আপনার **API Key / Token** কপি করুন।
+3. GitHub রিপোজিটরির **Settings** → **Secrets and variables** → **Actions** → **New repository secret** এ যান:
+   - Name: `BRIGHTDATA_API_TOKEN`
+   - Secret: আপনার Bright Data API টোকেন
+4. *(ঐচ্ছিক)* ডিফল্ট ডাটাসেট আইডি (`gd_lz11l67o2cb3r0lkj3`) বদলাতে চাইলে **Variables** ট্যাবে `BRIGHTDATA_DATASET_ID` যোগ করতে পারেন।
+
+#### খ) Apify ফ্রি টোকেন (ব্যাকআপ / রোটেশন পার্টনার — মাসে $5 ফ্রি ক্রেডিট)
+1. [apify.com](https://apify.com)-এ ফ্রি অ্যাকাউন্ট খুলে **Settings** → **API & Integrations** থেকে Personal API Token কপি করুন।
+2. GitHub **Actions Secrets**-এ যোগ করুন:
    - Name: `APIFY_TOKEN`
    - Secret: আপনার Apify টোকেন
-4. *(ঐচ্ছিক)* ইনস্ট্যান্ট আলাদা ব্যাকআপ অ্যালার্ট চাইলে নিচের সিক্রেটগুলোও দিতে পারেন:
-   - `NTFY_TOPIC` (যেকোনো গোপন নাম, যেমন `my-ict-radar-9821`)
-   - অথবা `TELEGRAM_BOT_TOKEN` ও `TELEGRAM_CHAT_ID`
+3. *(ঐচ্ছিক)* অফিশিয়াল স্ক্র্যাপারের বদলে সস্তা কমিউনিটি স্ক্র্যাপার ব্যবহার করতে **Variables** ট্যাবে `APIFY_ACTOR_ID` সেট করতে পারেন (যেমন `owner/actor-name`)।
+
+#### গ) রোটেশন মোড বদলানো (`failover` vs `rotate`)
+- **ডিফল্ট `failover`:** আগে `Bright Data` ব্যবহার করে; ক্রেডিট শেষ হলে (`HTTP 402` / `429` বা এরর) একই রানে অটোমেটিক `Apify`-এ সুইচ করে।
+- **`rotate` মোড:** একদিন `Bright Data`, পরের দিন `Apify` এভাবে পালাক্রমে চালাতে চাইলে GitHub **Settings → Secrets and variables → Actions → Variables** ট্যাবে `SCRAPER_MODE` = `rotate` দিন (অথবা `config/groups.json`-এ `"scraper": { "mode": "rotate" }`)।
+
+#### ঘ) ১০০% ফ্রি পাবলিক Telegram টিউশন চ্যানেল (ঐচ্ছিক)
+- কোনো পাবলিক টেলিগ্রাম টিউশন চ্যানেল থাকলে `config/groups.json`-এর `"telegram_channels"` লিস্টে যোগ করুন (যেমন `["dhaka_tuition"]`)—এতে কোনো ক্রেডিট বা API কী লাগে না।
+
+#### ঙ) আলাদা ব্যাকআপ পুশ অ্যালার্ট (ঐচ্ছিক)
+- `NTFY_TOPIC` (যেকোনো গোপন নাম, যেমন `my-ict-radar-9821`)
+- অথবা `TELEGRAM_BOT_TOKEN` ও `TELEGRAM_CHAT_ID`
 
 ### ৩.৪ প্রথম টেস্ট রান
 - GitHub-এর **Actions** → **Monitor Public FB Groups** → **Run workflow** চাপুন।
-- এরপর থেকে দিনে ৬ বার (সকাল ৮টা, দুপুর ১২টা, বিকেল ৪টা, রাত ৮টা, রাত ১২টা ও ভোর ৪টা BDT) স্বয়ংক্রিয়ভাবে চলবে।
+- এরপর থেকে দিনে ৪ বার (সকাল ১১:০০, দুপুর ৩:০০, সন্ধ্যা ৬:০০ ও রাত ৯:০০ BDT) স্বয়ংক্রিয়ভাবে চলবে।
 
 ---
 
