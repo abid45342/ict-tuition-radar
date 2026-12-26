@@ -41,8 +41,9 @@ LAST_RUN_PATH = ROOT_DIR / "data" / "last_run.json"
 DATA_FEED_PATH = ROOT_DIR / "data" / "feed.json"
 DOCS_FEED_PATH = ROOT_DIR / "docs" / "feed.json"
 SAMPLE_PATH = SCRIPT_DIR / "sample_apify_response.json"
+DEFAULT_APIFY_ACTOR_ID = "apify~facebook-groups-scraper"
 APIFY_ACTOR_URL = (
-    "https://api.apify.com/v2/acts/apify~facebook-groups-scraper/"
+    f"https://api.apify.com/v2/acts/{DEFAULT_APIFY_ACTOR_ID}/"
     "run-sync-get-dataset-items"
 )
 MAX_SEEN_IDS = 1000
@@ -138,13 +139,22 @@ def compute_since_cutoff(last_run_iso: str, now_dt: datetime | None = None) -> d
     return candidate
 
 
+def build_apify_endpoint(token: str) -> str:
+    raw_actor = os.environ.get("APIFY_ACTOR_ID", "").strip() or DEFAULT_APIFY_ACTOR_ID
+    actor_id = raw_actor.replace("/", "~")
+    return (
+        f"https://api.apify.com/v2/acts/{urllib.parse.quote(actor_id, safe='~-')}/"
+        f"run-sync-get-dataset-items?token={urllib.parse.quote(token)}"
+    )
+
+
 def fetch_apify_posts(
     enabled_groups: list[dict[str, Any]],
     max_posts_per_group: int,
     token: str,
     only_posts_newer_than: str = "",
 ) -> list[dict[str, Any]]:
-    endpoint = f"{APIFY_ACTOR_URL}?token={urllib.parse.quote(token)}"
+    endpoint = build_apify_endpoint(token)
     payload: dict[str, Any] = {
         "startUrls": [{"url": g["url"]} for g in enabled_groups],
         "resultsLimit": max_posts_per_group,
@@ -343,6 +353,16 @@ def run_monitor(dry_run: bool = False) -> int:
                 token,
                 only_posts_newer_than=cutoff_apify,
             )
+        except urllib.error.HTTPError as exc:
+            if exc.code == 402:
+                print(
+                    "[error] Apify returned HTTP 402 Payment Required — monthly free credit ($5) is exhausted. "
+                    "To resume: wait for your Apify monthly credit reset, update the APIFY_TOKEN secret in GitHub, "
+                    "or set a cheaper APIFY_ACTOR_ID repository variable."
+                )
+            else:
+                print(f"[error] Apify fetch failed: HTTP Error {exc.code}: {exc.reason}")
+            return 1
         except (urllib.error.URLError, json.JSONDecodeError, TimeoutError) as exc:
             print(f"[error] Apify fetch failed: {exc}")
             return 1

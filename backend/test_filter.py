@@ -362,7 +362,8 @@ class FilterTests(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 payload = json.loads(docs_feed.read_text(encoding="utf-8"))
                 default_public = payload.get("defaultPublicGroups", [])
-                self.assertEqual(len(default_public), 46)
+                self.assertEqual(len(default_public), 8)
+                self.assertEqual(CONFIG.get("max_posts_per_group"), 5)
                 for item in default_public:
                     self.assertTrue(item.get("name"))
                     self.assertTrue(
