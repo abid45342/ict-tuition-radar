@@ -2,7 +2,7 @@
 
 Pure Python standard library (zero pip dependencies) for fast GitHub Actions runs.
 Usage:
-  python backend/monitor.py             # Live mode (uses APIFY_TOKEN env var)
+  python backend/monitor.py             # Live mode (uses configured provider tokens)
   python backend/monitor.py --dry-run   # Local test using sample_apify_response.json
 """
 
@@ -53,7 +53,19 @@ DEFAULT_BRIGHTDATA_DATASET_ID = "gd_lz11l67o2cb3r0lkj3"
 BRIGHTDATA_API_BASE = "https://api.brightdata.com/datasets/v3"
 BRIGHTDATA_POLL_INTERVAL_SEC = 8
 BRIGHTDATA_POLL_TIMEOUT_SEC = 240
-DEFAULT_PROVIDERS = ["brightdata", "apify"]
+DEFAULT_PROVIDERS = [
+    "brightdata",
+    "apify",
+    "socialapis",
+    "scrapecreators",
+    "sociavault",
+    "rapidapi",
+]
+SOCIALAPIS_ENDPOINT = "https://api.socialapis.io/facebook/groups/posts"
+SCRAPECREATORS_ENDPOINT = "https://api.scrapecreators.com/v1/facebook/group/posts"
+SOCIAVAULT_ENDPOINT = "https://api.sociavault.com/v1/scrape/facebook/group/posts"
+DEFAULT_RAPIDAPI_HOST = "facebook-scraper3.p.rapidapi.com"
+DEFAULT_RAPIDAPI_PATH = "/group/posts"
 MAX_SEEN_IDS = 1000
 MAX_SEEN_FINGERPRINTS = 2500
 MIN_LOOKBACK_HOURS = 1
@@ -88,7 +100,7 @@ def normalize_group_url(url: str) -> str:
 
 
 def extract_post_text(raw: dict[str, Any]) -> str:
-    for key in ("text", "content", "Content", "message", "postText"):
+    for key in ("text", "content", "Content", "message", "postText", "caption", "body"):
         val = raw.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
@@ -108,16 +120,40 @@ def extract_group_url(raw: dict[str, Any]) -> str:
     return ""
 
 
+def _epoch_to_iso_utc(ts: int | float) -> str:
+    ts_val = float(ts)
+    if ts_val > 1_000_000_000_000:
+        ts_val = ts_val / 1000.0
+    return datetime.fromtimestamp(ts_val, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def extract_published_at(raw: dict[str, Any]) -> str:
-    for key in ("time", "date_posted", "Date posted", "publishedAt", "date", "createdAt"):
+    for key in (
+        "time",
+        "date_posted",
+        "Date posted",
+        "creation_time",
+        "created_time",
+        "publishedAt",
+        "publishTime",
+        "publish_time",
+        "date",
+        "createdAt",
+        "updated_time",
+    ):
         val = raw.get(key)
         if isinstance(val, str) and val.strip():
-            return val.strip()
+            s = val.strip()
+            if s.isdigit():
+                return _epoch_to_iso_utc(float(s))
+            return s
+        if not isinstance(val, bool) and isinstance(val, (int, float)) and val > 0:
+            return _epoch_to_iso_utc(val)
     ts = raw.get("timestamp")
-    if isinstance(ts, (int, float)) and ts > 0:
-        if ts > 1_000_000_000_000:
-            ts = ts / 1000.0
-        return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if isinstance(ts, str) and ts.strip().isdigit():
+        ts = float(ts.strip())
+    if not isinstance(ts, bool) and isinstance(ts, (int, float)) and ts > 0:
+        return _epoch_to_iso_utc(ts)
     return utc_now_iso()
 
 
@@ -277,6 +313,109 @@ def fetch_brightdata_posts(
     snapshot_url = f"{BRIGHTDATA_API_BASE}/snapshot/{urllib.parse.quote(snapshot_id)}?format=json"
     raw_snapshot = _brightdata_request(snapshot_url, token, timeout=120)
     return parse_json_or_ndjson(raw_snapshot)
+
+
+def _json_get_request(url: str, headers: dict[str, str], timeout: int = 30) -> Any:
+    req_headers = {"User-Agent": "ICTTuitionRadar/1.0", **headers}
+    req = urllib.request.Request(url, headers=req_headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def extract_posts_list(payload: Any) -> list[dict[str, Any]]:
+    """Extract a list of post dicts from heterogeneous JSON API response envelopes."""
+    if isinstance(payload, list):
+        return [p for p in payload if isinstance(p, dict)]
+    if not isinstance(payload, dict):
+        return []
+    for key in ("posts", "results", "items", "data"):
+        val = payload.get(key)
+        if isinstance(val, list):
+            return [p for p in val if isinstance(p, dict)]
+        if isinstance(val, dict):
+            nested = extract_posts_list(val)
+            if nested:
+                return nested
+    return []
+
+
+def extract_group_slug(group_url: str) -> str:
+    m = re.search(r"/groups/([^/?#]+)", group_url or "")
+    return m.group(1).strip() if m else ""
+
+
+def _stamp_group_meta(posts: list[dict[str, Any]], group: dict[str, Any]) -> list[dict[str, Any]]:
+    g_url = str(group.get("url") or "").strip()
+    g_name = str(group.get("name") or "").strip()
+    stamped: list[dict[str, Any]] = []
+    for post in posts:
+        if not isinstance(post, dict):
+            continue
+        copy = dict(post)
+        if not extract_group_url(copy) and g_url:
+            copy["groupUrl"] = g_url
+        if not (copy.get("groupName") or copy.get("group_name") or copy.get("groupTitle")) and g_name:
+            copy["groupName"] = g_name
+        stamped.append(copy)
+    return stamped
+
+
+def fetch_socialapis_group_posts(
+    group: dict[str, Any],
+    max_posts: int,
+    token: str,
+    after_time: str = "",
+) -> list[dict[str, Any]]:
+    params: dict[str, str] = {
+        "link": group["url"],
+        "limit": str(min(max(max_posts, 1), 9)),
+        "timezone": "UTC",
+    }
+    if after_time:
+        params["after_time"] = after_time
+    url = f"{SOCIALAPIS_ENDPOINT}?{urllib.parse.urlencode(params)}"
+    payload = _json_get_request(url, {"x-api-token": token}, timeout=30)
+    return _stamp_group_meta(extract_posts_list(payload), group)
+
+
+def fetch_scrapecreators_group_posts(
+    group: dict[str, Any],
+    token: str,
+) -> list[dict[str, Any]]:
+    params = {"url": group["url"], "sort_by": "CHRONOLOGICAL"}
+    url = f"{SCRAPECREATORS_ENDPOINT}?{urllib.parse.urlencode(params)}"
+    payload = _json_get_request(url, {"x-api-key": token}, timeout=30)
+    return _stamp_group_meta(extract_posts_list(payload), group)
+
+
+def fetch_sociavault_group_posts(
+    group: dict[str, Any],
+    token: str,
+) -> list[dict[str, Any]]:
+    params = {"url": group["url"]}
+    url = f"{SOCIAVAULT_ENDPOINT}?{urllib.parse.urlencode(params)}"
+    payload = _json_get_request(url, {"X-API-Key": token}, timeout=30)
+    return _stamp_group_meta(extract_posts_list(payload), group)
+
+
+def fetch_rapidapi_group_posts(
+    group: dict[str, Any],
+    token: str,
+    host: str = "",
+    path: str = "",
+) -> list[dict[str, Any]]:
+    r_host = host.strip() or os.environ.get("RAPIDAPI_HOST", "").strip() or DEFAULT_RAPIDAPI_HOST
+    r_path = path.strip() or os.environ.get("RAPIDAPI_PATH", "").strip() or DEFAULT_RAPIDAPI_PATH
+    if not r_path.startswith("/"):
+        r_path = "/" + r_path
+    params: dict[str, str] = {"url": group["url"]}
+    slug = extract_group_slug(group["url"])
+    if slug:
+        params["group_id"] = slug
+    url = f"https://{r_host}{r_path}?{urllib.parse.urlencode(params)}"
+    headers = {"X-RapidAPI-Key": token, "X-RapidAPI-Host": r_host}
+    payload = _json_get_request(url, headers, timeout=30)
+    return _stamp_group_meta(extract_posts_list(payload), group)
 
 
 def _strip_html_to_text(fragment: str) -> str:
@@ -539,6 +678,7 @@ def run_monitor(dry_run: bool = False) -> int:
     cutoff_apify = cutoff_dt.strftime("%Y-%m-%dT%H:%M:%S")
     cutoff_brightdata = cutoff_dt.strftime("%Y-%m-%dT%H:%M:%S.000Z")
     provider_used = ""
+    providers_used: list[str] = []
     provider_errors: list[str] = []
     raw_posts: list[dict[str, Any]] = []
 
@@ -546,9 +686,14 @@ def run_monitor(dry_run: bool = False) -> int:
         print(f"[info] Dry run using {SAMPLE_PATH}")
         raw_posts = read_json(SAMPLE_PATH, [])
         provider_used = "dry_run"
+        providers_used = ["dry_run"]
     else:
         brightdata_token = os.environ.get("BRIGHTDATA_API_TOKEN", "").strip()
         apify_token = os.environ.get("APIFY_TOKEN", "").strip()
+        socialapis_token = os.environ.get("SOCIALAPIS_TOKEN", "").strip()
+        scrapecreators_token = os.environ.get("SCRAPECREATORS_API_KEY", "").strip()
+        sociavault_token = os.environ.get("SOCIAVAULT_API_KEY", "").strip()
+        rapidapi_key = os.environ.get("RAPIDAPI_KEY", "").strip()
         telegram_channels = config.get("telegram_channels", [])
         if not isinstance(telegram_channels, list):
             telegram_channels = []
@@ -557,6 +702,10 @@ def run_monitor(dry_run: bool = False) -> int:
         available_providers = {
             "brightdata": bool(brightdata_token),
             "apify": bool(apify_token),
+            "socialapis": bool(socialapis_token),
+            "scrapecreators": bool(scrapecreators_token),
+            "sociavault": bool(sociavault_token),
+            "rapidapi": bool(rapidapi_key),
         }
         provider_order = resolve_provider_order(config, available_providers, now_dt=run_started_dt)
 
@@ -568,56 +717,131 @@ def run_monitor(dry_run: bool = False) -> int:
             return 0
 
         if not provider_order and not has_telegram:
-            print("[info] Neither BRIGHTDATA_API_TOKEN nor APIFY_TOKEN is set. Keeping existing feed unchanged.")
+            print(
+                "[info] No scraper provider token is set "
+                "(BRIGHTDATA_API_TOKEN, APIFY_TOKEN, SOCIALAPIS_TOKEN, "
+                "SCRAPECREATORS_API_KEY, SOCIAVAULT_API_KEY, RAPIDAPI_KEY). "
+                "Keeping existing feed unchanged."
+            )
             feed_payload = build_feed_payload(existing_posts[:max_feed_items], config)
             write_json(DATA_FEED_PATH, feed_payload)
             write_json(DOCS_FEED_PATH, feed_payload)
             return 0
 
         fb_posts: list[dict[str, Any]] = []
-        fb_succeeded = False
-        if public_groups and provider_order:
+        remaining_groups = list(public_groups)
+        cutoff_iso_z = f"{cutoff_apify}Z"
+        if remaining_groups and provider_order:
             print(
                 f"[info] Facebook provider order: {provider_order} "
-                f"(newer than {cutoff_apify}Z, limit {max_posts_per_group}/group)..."
+                f"(newer than {cutoff_iso_z}, limit {max_posts_per_group}/group)..."
             )
             for provider in provider_order:
-                try:
-                    if provider == "brightdata":
-                        fb_posts = fetch_brightdata_posts(
-                            public_groups,
-                            max_posts_per_group,
-                            brightdata_token,
-                            start_date=cutoff_brightdata,
-                        )
-                    elif provider == "apify":
-                        fb_posts = fetch_apify_posts(
-                            public_groups,
-                            max_posts_per_group,
-                            apify_token,
-                            only_posts_newer_than=cutoff_apify,
-                        )
-                    else:
-                        print(f"[warn] Unknown scraper provider skipped: {provider}")
-                        continue
-                    provider_used = provider
-                    fb_succeeded = True
-                    print(f"[info] Provider '{provider}' returned {len(fb_posts)} post(s).")
+                if not remaining_groups:
                     break
-                except urllib.error.HTTPError as exc:
-                    if exc.code == 402:
-                        msg = (
-                            f"{provider}: HTTP 402 Payment Required — free credit exhausted "
-                            f"(failing over if another provider is available)."
-                        )
-                    else:
-                        msg = f"{provider}: HTTP Error {exc.code}: {exc.reason}"
-                    print(f"[warn] {msg}")
-                    provider_errors.append(msg)
-                except (urllib.error.URLError, json.JSONDecodeError, TimeoutError, RuntimeError) as exc:
-                    msg = f"{provider}: {exc}"
-                    print(f"[warn] {msg}")
-                    provider_errors.append(msg)
+                if provider in ("brightdata", "apify"):
+                    try:
+                        if provider == "brightdata":
+                            batch_posts = fetch_brightdata_posts(
+                                remaining_groups,
+                                max_posts_per_group,
+                                brightdata_token,
+                                start_date=cutoff_brightdata,
+                            )
+                        else:
+                            batch_posts = fetch_apify_posts(
+                                remaining_groups,
+                                max_posts_per_group,
+                                apify_token,
+                                only_posts_newer_than=cutoff_apify,
+                            )
+                        fb_posts.extend(batch_posts)
+                        providers_used.append(provider)
+                        remaining_groups = []
+                        print(f"[info] Provider '{provider}' returned {len(batch_posts)} post(s).")
+                        break
+                    except urllib.error.HTTPError as exc:
+                        if exc.code == 402:
+                            msg = (
+                                f"{provider}: HTTP 402 Payment Required — free credit exhausted "
+                                f"(failing over if another provider is available)."
+                            )
+                        elif exc.code == 429:
+                            msg = (
+                                f"{provider}: HTTP 429 Too Many Requests — quota/rate limit reached "
+                                f"(failing over if another provider is available)."
+                            )
+                        else:
+                            msg = f"{provider}: HTTP Error {exc.code}: {exc.reason}"
+                        print(f"[warn] {msg}")
+                        provider_errors.append(msg)
+                    except (urllib.error.URLError, json.JSONDecodeError, TimeoutError, RuntimeError, OSError) as exc:
+                        msg = f"{provider}: {exc}"
+                        print(f"[warn] {msg}")
+                        provider_errors.append(msg)
+                elif provider in ("socialapis", "scrapecreators", "sociavault", "rapidapi"):
+                    still_remaining: list[dict[str, Any]] = []
+                    got_any_for_provider = False
+                    fetched_count = 0
+                    for idx, grp in enumerate(remaining_groups):
+                        try:
+                            if provider == "socialapis":
+                                grp_posts = fetch_socialapis_group_posts(
+                                    grp,
+                                    max_posts_per_group,
+                                    socialapis_token,
+                                    after_time=cutoff_iso_z,
+                                )
+                            elif provider == "scrapecreators":
+                                grp_posts = fetch_scrapecreators_group_posts(grp, scrapecreators_token)
+                            elif provider == "sociavault":
+                                grp_posts = fetch_sociavault_group_posts(grp, sociavault_token)
+                            else:
+                                grp_posts = fetch_rapidapi_group_posts(grp, rapidapi_key)
+                            fb_posts.extend(grp_posts)
+                            fetched_count += len(grp_posts)
+                            got_any_for_provider = True
+                        except urllib.error.HTTPError as exc:
+                            grp_label = extract_group_slug(grp.get("url", "")) or grp.get("name", "group")
+                            if exc.code == 402:
+                                msg = (
+                                    f"{provider} ({grp_label}): HTTP 402 Payment Required — free credit exhausted "
+                                    f"(passing remaining {len(remaining_groups) - idx} group(s) to next provider)."
+                                )
+                            elif exc.code == 429:
+                                msg = (
+                                    f"{provider} ({grp_label}): HTTP 429 Too Many Requests — rate/quota limit "
+                                    f"(passing remaining {len(remaining_groups) - idx} group(s) to next provider)."
+                                )
+                            elif exc.code in (401, 403):
+                                msg = (
+                                    f"{provider} ({grp_label}): HTTP {exc.code} {exc.reason} — auth/access rejected "
+                                    f"(passing remaining {len(remaining_groups) - idx} group(s) to next provider)."
+                                )
+                            else:
+                                msg = f"{provider} ({grp_label}): HTTP Error {exc.code}: {exc.reason}"
+                            print(f"[warn] {msg}")
+                            provider_errors.append(msg)
+                            if exc.code in (401, 402, 403, 429):
+                                still_remaining.extend(remaining_groups[idx:])
+                                break
+                            still_remaining.append(grp)
+                        except (urllib.error.URLError, json.JSONDecodeError, TimeoutError, RuntimeError, OSError) as exc:
+                            grp_label = extract_group_slug(grp.get("url", "")) or grp.get("name", "group")
+                            msg = f"{provider} ({grp_label}): {exc}"
+                            print(f"[warn] {msg}")
+                            provider_errors.append(msg)
+                            still_remaining.append(grp)
+                    if got_any_for_provider:
+                        providers_used.append(provider)
+                    remaining_groups = still_remaining
+                    print(
+                        f"[info] Provider '{provider}' returned {fetched_count} post(s) "
+                        f"({len(remaining_groups)} group(s) remaining)."
+                    )
+                else:
+                    print(f"[warn] Unknown scraper provider skipped: {provider}")
+            provider_used = ",".join(providers_used)
 
         tg_posts: list[dict[str, Any]] = []
         if has_telegram:
@@ -628,7 +852,7 @@ def run_monitor(dry_run: bool = False) -> int:
                 provider_used = "telegram"
 
         raw_posts = fb_posts + tg_posts
-        if public_groups and provider_order and not fb_succeeded and not tg_posts:
+        if public_groups and provider_order and not providers_used and not tg_posts:
             print(
                 "[error] All configured Facebook scraper providers failed and no Telegram posts were retrieved: "
                 + "; ".join(provider_errors)
@@ -754,6 +978,7 @@ def run_monitor(dry_run: bool = False) -> int:
                 "last_run_at": run_started_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "only_posts_newer_than": f"{cutoff_apify}Z",
                 "provider_used": provider_used,
+                "providers_used": providers_used,
                 "provider_errors": provider_errors,
             },
         )

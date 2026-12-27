@@ -353,7 +353,14 @@
   },
   "scraper": {
     "mode": "failover",
-    "providers": ["brightdata", "apify"]
+    "providers": [
+      "brightdata",
+      "apify",
+      "socialapis",
+      "scrapecreators",
+      "sociavault",
+      "rapidapi"
+    ]
   },
   "telegram_channels": [],
   "max_posts_per_group": 15,

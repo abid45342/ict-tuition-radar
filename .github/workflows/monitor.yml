@@ -29,6 +29,12 @@ jobs:
           BRIGHTDATA_DATASET_ID: ${{ vars.BRIGHTDATA_DATASET_ID }}
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
           APIFY_ACTOR_ID: ${{ vars.APIFY_ACTOR_ID }}
+          SOCIALAPIS_TOKEN: ${{ secrets.SOCIALAPIS_TOKEN }}
+          SCRAPECREATORS_API_KEY: ${{ secrets.SCRAPECREATORS_API_KEY }}
+          SOCIAVAULT_API_KEY: ${{ secrets.SOCIAVAULT_API_KEY }}
+          RAPIDAPI_KEY: ${{ secrets.RAPIDAPI_KEY }}
+          RAPIDAPI_HOST: ${{ vars.RAPIDAPI_HOST }}
+          RAPIDAPI_PATH: ${{ vars.RAPIDAPI_PATH }}
           SCRAPER_MODE: ${{ vars.SCRAPER_MODE }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}

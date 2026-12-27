@@ -393,6 +393,26 @@ class FilterTests(unittest.TestCase):
             self.assertEqual(len(order_b), 2)
             self.assertNotEqual(order_a[0], order_b[0])
 
+        cfg_multi = {
+            "scraper": {
+                "mode": "rotate",
+                "providers": ["brightdata", "apify", "socialapis", "scrapecreators"],
+            }
+        }
+        day_c = datetime(2026, 12, 28, 5, 0, tzinfo=timezone.utc)
+        avail_multi = {
+            "brightdata": True,
+            "apify": True,
+            "socialapis": True,
+            "scrapecreators": False,
+        }
+        with mock.patch.dict(os.environ, {"SCRAPER_MODE": ""}, clear=False):
+            m_a = monitor.resolve_provider_order(cfg_multi, avail_multi, now_dt=day_a)
+            m_b = monitor.resolve_provider_order(cfg_multi, avail_multi, now_dt=day_b)
+            m_c = monitor.resolve_provider_order(cfg_multi, avail_multi, now_dt=day_c)
+            self.assertEqual(len(m_a), 3)
+            self.assertEqual({m_a[0], m_b[0], m_c[0]}, {"brightdata", "apify", "socialapis"})
+
     def test_live_failover_brightdata_402_to_apify(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -505,6 +525,196 @@ class FilterTests(unittest.TestCase):
                 }
             ],
         )
+
+    def test_new_json_provider_adapters(self) -> None:
+        captured: list[tuple[str, dict[str, str]]] = []
+        grp = {"name": "Banasree Tuition", "url": "https://www.facebook.com/groups/376879653900412/"}
+
+        class _FakeResp:
+            def __init__(self, body: Any) -> None:
+                self._raw = json.dumps(body).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> bool:
+                return False
+
+        def fake_urlopen(req: Any, timeout: int = 30) -> _FakeResp:
+            del timeout
+            hdrs = {k.lower(): v for k, v in req.header_items()}
+            captured.append((req.full_url, hdrs))
+            if "api.socialapis.io" in req.full_url:
+                return _FakeResp(
+                    {
+                        "posts": [
+                            {
+                                "id": "sa-1",
+                                "message": "Male Tutor | Class 11 | Sub: ICT | 5k",
+                                "creation_time": 1766700000,
+                            }
+                        ]
+                    }
+                )
+            if "api.scrapecreators.com" in req.full_url:
+                return _FakeResp(
+                    {
+                        "results": [
+                            {
+                                "id": "sc-2",
+                                "caption": "Male Tutor | Class 12 | Sub: ICT | 6k",
+                                "publish_time": "1766700100",
+                            }
+                        ]
+                    }
+                )
+            if "api.sociavault.com" in req.full_url:
+                return _FakeResp(
+                    {
+                        "data": {
+                            "posts": [
+                                {
+                                    "id": "sv-3",
+                                    "text": "Male Tutor | Class 8 (BM) | Math, Science | 6k",
+                                    "publishTime": 1766700200,
+                                }
+                            ]
+                        }
+                    }
+                )
+            if "facebook-scraper3.p.rapidapi.com" in req.full_url:
+                return _FakeResp(
+                    {
+                        "items": [
+                            {
+                                "id": "ra-4",
+                                "body": "Male Tutor | Class 11 | Sub: ICT | 4.5k",
+                                "created_time": "2026-12-27T18:00:00Z",
+                            }
+                        ]
+                    }
+                )
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+        with mock.patch.object(monitor.urllib.request, "urlopen", side_effect=fake_urlopen):
+            sa = monitor.fetch_socialapis_group_posts(grp, 15, "sa-tok", after_time="2026-12-27T15:00:00Z")
+            sc = monitor.fetch_scrapecreators_group_posts(grp, "sc-tok")
+            sv = monitor.fetch_sociavault_group_posts(grp, "sv-tok")
+            ra = monitor.fetch_rapidapi_group_posts(grp, "ra-tok")
+
+        self.assertEqual(len(sa), 1)
+        self.assertEqual(sa[0]["groupUrl"], grp["url"])
+        self.assertEqual(monitor.extract_post_text(sa[0]), "Male Tutor | Class 11 | Sub: ICT | 5k")
+        self.assertTrue(monitor.extract_published_at(sa[0]).endswith("Z"))
+        self.assertIn("limit=9", captured[0][0])
+        self.assertIn("timezone=UTC", captured[0][0])
+        self.assertIn("after_time=2026-12-27T15%3A00%3A00Z", captured[0][0])
+        self.assertEqual(captured[0][1].get("x-api-token"), "sa-tok")
+
+        self.assertEqual(len(sc), 1)
+        self.assertEqual(monitor.extract_post_text(sc[0]), "Male Tutor | Class 12 | Sub: ICT | 6k")
+        self.assertTrue(monitor.extract_published_at(sc[0]).endswith("Z"))
+        self.assertIn("sort_by=CHRONOLOGICAL", captured[1][0])
+        self.assertEqual(captured[1][1].get("x-api-key"), "sc-tok")
+
+        self.assertEqual(len(sv), 1)
+        self.assertEqual(monitor.extract_post_text(sv[0]), "Male Tutor | Class 8 (BM) | Math, Science | 6k")
+        self.assertTrue(monitor.extract_published_at(sv[0]).endswith("Z"))
+        self.assertEqual(captured[2][1].get("x-api-key"), "sv-tok")
+
+        self.assertEqual(len(ra), 1)
+        self.assertEqual(monitor.extract_post_text(ra[0]), "Male Tutor | Class 11 | Sub: ICT | 4.5k")
+        self.assertEqual(monitor.extract_published_at(ra[0]), "2026-12-27T18:00:00Z")
+        self.assertIn("group_id=376879653900412", captured[3][0])
+        self.assertEqual(captured[3][1].get("x-rapidapi-key"), "ra-tok")
+        self.assertEqual(captured[3][1].get("x-rapidapi-host"), "facebook-scraper3.p.rapidapi.com")
+
+    def test_multi_hop_partial_failover_chain(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            seen_path = tmp_path / "seen_ids.json"
+            fp_path = tmp_path / "seen_fingerprints.json"
+            last_run_path = tmp_path / "last_run.json"
+            data_feed = tmp_path / "data_feed.json"
+            docs_feed = tmp_path / "docs_feed.json"
+            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            err_402 = urllib.error.HTTPError("https://example.com", 402, "Payment Required", {}, None)
+            err_429 = urllib.error.HTTPError("https://example.com", 429, "Too Many Requests", {}, None)
+            sa_calls = {"n": 0}
+            sc_calls: list[str] = []
+
+            def fake_sa(group: dict[str, Any], max_posts: int, token: str, after_time: str = "") -> list[dict[str, Any]]:
+                del max_posts, token, after_time
+                sa_calls["n"] += 1
+                if sa_calls["n"] == 1:
+                    return [
+                        {
+                            "id": "sa-post-1",
+                            "groupName": group["name"],
+                            "groupUrl": group["url"],
+                            "url": f"{group['url']}posts/sa1",
+                            "time": now_iso,
+                            "text": "Male Tutor Needed | Class 11 | Sub: ICT | Salary: 5k",
+                        }
+                    ]
+                raise err_429
+
+            def fake_sc(group: dict[str, Any], token: str) -> list[dict[str, Any]]:
+                del token
+                sc_calls.append(group["url"])
+                if len(sc_calls) == 1:
+                    return [
+                        {
+                            "id": "sc-post-2",
+                            "groupName": group["name"],
+                            "groupUrl": group["url"],
+                            "url": f"{group['url']}posts/sc2",
+                            "time": now_iso,
+                            "text": "Male Tutor Needed | Class 8 (BM) | Math, Science | Salary: 6k",
+                        }
+                    ]
+                return []
+
+            env_patch = {
+                "BRIGHTDATA_API_TOKEN": "bd-t",
+                "APIFY_TOKEN": "ap-t",
+                "SOCIALAPIS_TOKEN": "sa-t",
+                "SCRAPECREATORS_API_KEY": "sc-t",
+                "SOCIAVAULT_API_KEY": "",
+                "RAPIDAPI_KEY": "",
+                "SCRAPER_MODE": "failover",
+            }
+            with (
+                mock.patch.dict(os.environ, env_patch, clear=False),
+                mock.patch.object(monitor, "SEEN_PATH", seen_path),
+                mock.patch.object(monitor, "SEEN_FINGERPRINTS_PATH", fp_path),
+                mock.patch.object(monitor, "LAST_RUN_PATH", last_run_path),
+                mock.patch.object(monitor, "DATA_FEED_PATH", data_feed),
+                mock.patch.object(monitor, "DOCS_FEED_PATH", docs_feed),
+                mock.patch.object(monitor, "fetch_brightdata_posts", side_effect=err_402) as mock_bd,
+                mock.patch.object(monitor, "fetch_apify_posts", side_effect=err_402) as mock_ap,
+                mock.patch.object(monitor, "fetch_socialapis_group_posts", side_effect=fake_sa),
+                mock.patch.object(monitor, "fetch_scrapecreators_group_posts", side_effect=fake_sc),
+            ):
+                rc = monitor.run_monitor(dry_run=False)
+                self.assertEqual(rc, 0)
+                mock_bd.assert_called_once()
+                mock_ap.assert_called_once()
+                self.assertEqual(sa_calls["n"], 2)
+                self.assertEqual(len(sc_calls), 7)  # 8 enabled groups - 1 handled by socialapis
+                feed_out = json.loads(docs_feed.read_text(encoding="utf-8"))
+                self.assertEqual(feed_out["totalPosts"], 2)
+                ids = {p["id"] for p in feed_out["posts"]}
+                self.assertEqual(ids, {"fb-sa-post-1", "fb-sc-post-2"})
+                last_run = json.loads(last_run_path.read_text(encoding="utf-8"))
+                self.assertEqual(last_run["providers_used"], ["socialapis", "scrapecreators"])
+                self.assertEqual(last_run["provider_used"], "socialapis,scrapecreators")
+                self.assertTrue(any("402" in e for e in last_run["provider_errors"]))
+                self.assertTrue(any("429" in e for e in last_run["provider_errors"]))
 
     def test_default_public_groups_exported_in_feed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

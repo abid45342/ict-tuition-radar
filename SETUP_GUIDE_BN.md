@@ -42,33 +42,31 @@
 ### ৩.২ পাবলিক গ্রুপ লিংক বসান
 - `config/groups.json` ফাইলটি এডিট করে `public_groups`-এর ভেতরে আপনার জয়েন করা পাবলিক টিউশন গ্রুপের লিংক বসান এবং `"enabled": true` করে কমিট/পুশ করুন।
 
-### ৩.৩ ফ্রি স্ক্র্যাপার রোটেশন/ফেইলওভার সেটআপ (Bright Data + Apify + Telegram)
+### ৩.৩ ফ্রি স্ক্র্যাপার রোটেশন/ফেইলওভার সেটআপ (৬-প্রোভাইডার মাস্টার চেইন)
 
-পুরো মাস সম্পূর্ণ ফ্রিতে চালানোর জন্য এখন **মাল্টি-প্রোভাইডার অটো-ফেইলওভার ও রোটেশন** চালু আছে।
+পুরো মাস সর্বোচ্চ ফ্রি ক্রেডিটে চালানোর জন্য এখন **৬টি প্রোভাইডারের অটো-ফেইলওভার ও পার-গ্রুপ রোটেশন** চালু আছে। নিচের যেকোনো ১ থেকে ৬টি Secret যোগ করলেই সেটি স্বয়ংক্রিয়ভাবে চেইনে যুক্ত হয়ে যাবে:
 
-#### ক) Bright Data ফ্রি টোকেন যোগ করুন (মাসে ৫,০০০ ফ্রি ক্রেডিট — কার্ড লাগে না)
-1. [brightdata.com](https://brightdata.com)-এ একটি ফ্রি অ্যাকাউন্ট খুলুন (প্রতি মাসের ১ তারিখে **৫,০০০ ফ্রি রেকর্ড** রিসেট হয়)।
-2. ড্যাশবোর্ড থেকে আপনার **API Key / Token** কপি করুন।
-3. GitHub রিপোজিটরির **Settings** → **Secrets and variables** → **Actions** → **New repository secret** এ যান:
-   - Name: `BRIGHTDATA_API_TOKEN`
-   - Secret: আপনার Bright Data API টোকেন
-4. *(ঐচ্ছিক)* ডিফল্ট ডাটাসেট আইডি (`gd_lz11l67o2cb3r0lkj3`) বদলাতে চাইলে **Variables** ট্যাবে `BRIGHTDATA_DATASET_ID` যোগ করতে পারেন।
+| ক্রম | প্রোভাইডার | GitHub Secret নাম | ফ্রি লিমিট (সংক্ষেপে) | ঐচ্ছিক Variable |
+| :--- | :--- | :--- | :--- | :--- |
+| ১ | **Bright Data** *(প্রস্তাবিত)* | `BRIGHTDATA_API_TOKEN` | মাসে ৫,০০০ ফ্রি রেকর্ড (মাসের ১ তারিখে রিসেট, কার্ড লাগে না) | `BRIGHTDATA_DATASET_ID` |
+| ২ | **Apify** | `APIFY_TOKEN` | মাসে $5 ফ্রি ক্রেডিট (সস্তা কমিউনিটি অ্যাক্টরে ~৩,০০০–৭,০০০+ পোস্ট) | `APIFY_ACTOR_ID` |
+| ৩ | **SocialAPIs.io** | `SOCIALAPIS_TOKEN` | মাসে ২০০ ফ্রি কল (মাসিক রিসেট, `after_time` সাপোর্ট, কার্ড লাগে না) | — |
+| ৪ | **ScrapeCreators** | `SCRAPECREATORS_API_KEY` | ফ্রি ওয়ান-টাইম ট্রায়াল ক্রেডিট (`CHRONOLOGICAL` সাপোর্ট) | — |
+| ৫ | **SociaVault** | `SOCIAVAULT_API_KEY` | ৫০টি ফ্রি ওয়ান-টাইম ক্রেডিট (কার্ড লাগে না) | — |
+| ৬ | **RapidAPI** | `RAPIDAPI_KEY` | পাবলিশার ভেদে মাসে ৫০–৫০০ ফ্রি কল | `RAPIDAPI_HOST`, `RAPIDAPI_PATH` |
 
-#### খ) Apify ফ্রি টোকেন (ব্যাকআপ / রোটেশন পার্টনার — মাসে $5 ফ্রি ক্রেডিট)
-1. [apify.com](https://apify.com)-এ ফ্রি অ্যাকাউন্ট খুলে **Settings** → **API & Integrations** থেকে Personal API Token কপি করুন।
-2. GitHub **Actions Secrets**-এ যোগ করুন:
-   - Name: `APIFY_TOKEN`
-   - Secret: আপনার Apify টোকেন
-3. *(ঐচ্ছিক)* অফিশিয়াল স্ক্র্যাপারের বদলে সস্তা কমিউনিটি স্ক্র্যাপার ব্যবহার করতে **Variables** ট্যাবে `APIFY_ACTOR_ID` সেট করতে পারেন (যেমন `owner/actor-name`)।
+*(নোট: **Scrapfly** ইচ্ছাকৃতভাবে বাদ দেওয়া হয়েছে কারণ এটি ক্লিন JSON-এর বদলে raw HTML দেয় এবং প্রতি পেজে ~২১ ক্রেডিট খরচ করে।)*
 
-#### গ) রোটেশন মোড বদলানো (`failover` vs `rotate`)
-- **ডিফল্ট `failover`:** আগে `Bright Data` ব্যবহার করে; ক্রেডিট শেষ হলে (`HTTP 402` / `429` বা এরর) একই রানে অটোমেটিক `Apify`-এ সুইচ করে।
-- **`rotate` মোড:** একদিন `Bright Data`, পরের দিন `Apify` এভাবে পালাক্রমে চালাতে চাইলে GitHub **Settings → Secrets and variables → Actions → Variables** ট্যাবে `SCRAPER_MODE` = `rotate` দিন (অথবা `config/groups.json`-এ `"scraper": { "mode": "rotate" }`)।
+#### ক) GitHub Secret যোগ করার নিয়ম
+1. যেকোনো প্রোভাইডারে (প্রথমে [brightdata.com](https://brightdata.com) প্রস্তাবিত) ফ্রি অ্যাকাউন্ট খুলে API Key/Token কপি করুন।
+2. GitHub রিপোজিটরির **Settings** → **Secrets and variables** → **Actions** → **New repository secret** এ গিয়ে উপরের টেবিলের সঠিক নাম দিয়ে Token সেভ করুন।
+3. `RAPIDAPI_HOST` (ডিফল্ট `facebook-scraper3.p.rapidapi.com`), `RAPIDAPI_PATH` (ডিফল্ট `/group/posts`), `BRIGHTDATA_DATASET_ID` (`gd_lz11l67o2cb3r0lkj3`) বা `APIFY_ACTOR_ID` বদলাতে চাইলে **Variables** ট্যাবে সেট করুন।
 
-#### ঘ) ১০০% ফ্রি পাবলিক Telegram টিউশন চ্যানেল (ঐচ্ছিক)
-- কোনো পাবলিক টেলিগ্রাম টিউশন চ্যানেল থাকলে `config/groups.json`-এর `"telegram_channels"` লিস্টে যোগ করুন (যেমন `["dhaka_tuition"]`)—এতে কোনো ক্রেডিট বা API কী লাগে না।
+#### খ) রোটেশন ও পার-গ্রুপ ফেইলওভার মোড (`failover` vs `rotate`)
+- **ডিফল্ট `failover`:** টেবিলের ক্রম অনুযায়ী চলে; কোনো প্রোভাইডারে `HTTP 401/402/403/429` হলে বাকি গ্রুপগুলো সাথে সাথেই একই রানে পরের প্রোভাইডারে চলে যায়।
+- **`rotate` মোড:** প্রতিদিন শুরুর প্রোভাইডার ঘুরিয়ে চালাতে GitHub **Actions → Variables** ট্যাবে `SCRAPER_MODE` = `rotate` দিন (অথবা `config/groups.json`-এ `"scraper": { "mode": "rotate" }`)।
 
-#### ঙ) আলাদা ব্যাকআপ পুশ অ্যালার্ট (ঐচ্ছিক)
+#### গ) আলাদা ব্যাকআপ পুশ অ্যালার্ট (ঐচ্ছিক)
 - `NTFY_TOPIC` (যেকোনো গোপন নাম, যেমন `my-ict-radar-9821`)
 - অথবা `TELEGRAM_BOT_TOKEN` ও `TELEGRAM_CHAT_ID`
 
