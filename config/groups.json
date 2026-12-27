@@ -356,6 +356,6 @@
     "providers": ["brightdata", "apify"]
   },
   "telegram_channels": [],
-  "max_posts_per_group": 5,
+  "max_posts_per_group": 15,
   "max_feed_items": 100
 }

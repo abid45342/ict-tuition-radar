@@ -88,7 +88,7 @@ def normalize_group_url(url: str) -> str:
 
 
 def extract_post_text(raw: dict[str, Any]) -> str:
-    for key in ("text", "content", "message", "postText"):
+    for key in ("text", "content", "Content", "message", "postText"):
         val = raw.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
@@ -109,7 +109,7 @@ def extract_group_url(raw: dict[str, Any]) -> str:
 
 
 def extract_published_at(raw: dict[str, Any]) -> str:
-    for key in ("time", "date_posted", "publishedAt", "date", "createdAt"):
+    for key in ("time", "date_posted", "Date posted", "publishedAt", "date", "createdAt"):
         val = raw.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
@@ -243,16 +243,19 @@ def fetch_brightdata_posts(
     max_posts_per_group: int,
     token: str,
     dataset_id: str = "",
+    start_date: str = "",
 ) -> list[dict[str, Any]]:
     ds_id = dataset_id.strip() or os.environ.get("BRIGHTDATA_DATASET_ID", "").strip() or DEFAULT_BRIGHTDATA_DATASET_ID
     trigger_url = (
         f"{BRIGHTDATA_API_BASE}/trigger?"
         f"dataset_id={urllib.parse.quote(ds_id)}&format=json&include_errors=true"
     )
-    body = [
-        {"url": g["url"], "num_of_posts": max_posts_per_group}
-        for g in enabled_groups
-    ]
+    body: list[dict[str, Any]] = []
+    for g in enabled_groups:
+        entry: dict[str, Any] = {"url": g["url"], "num_of_posts": max_posts_per_group}
+        if start_date:
+            entry["start_date"] = start_date
+        body.append(entry)
     trigger_resp = json.loads(_brightdata_request(trigger_url, token, payload=body, timeout=60))
     snapshot_id = str(trigger_resp.get("snapshot_id") or "").strip() if isinstance(trigger_resp, dict) else ""
     if not snapshot_id:
@@ -534,6 +537,7 @@ def run_monitor(dry_run: bool = False) -> int:
     run_started_dt = datetime.now(timezone.utc)
     cutoff_dt = compute_since_cutoff(last_run_iso, now_dt=run_started_dt)
     cutoff_apify = cutoff_dt.strftime("%Y-%m-%dT%H:%M:%S")
+    cutoff_brightdata = cutoff_dt.strftime("%Y-%m-%dT%H:%M:%S.000Z")
     provider_used = ""
     provider_errors: list[str] = []
     raw_posts: list[dict[str, Any]] = []
@@ -584,6 +588,7 @@ def run_monitor(dry_run: bool = False) -> int:
                             public_groups,
                             max_posts_per_group,
                             brightdata_token,
+                            start_date=cutoff_brightdata,
                         )
                     elif provider == "apify":
                         fb_posts = fetch_apify_posts(

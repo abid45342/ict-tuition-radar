@@ -461,6 +461,51 @@ class FilterTests(unittest.TestCase):
         self.assertIn("Sub: ICT", posts[0]["text"])
         self.assertEqual(posts[0]["publishedAt"], "2026-12-26T15:00:00+00:00")
 
+    def test_brightdata_trigger_includes_start_date(self) -> None:
+        calls: list[tuple[str, Any]] = []
+
+        def fake_req(url: str, token: str, payload: Any = None, timeout: int = 60) -> str:
+            del token, timeout
+            calls.append((url, payload))
+            if "/trigger?" in url:
+                return json.dumps({"snapshot_id": "snap-123"})
+            if "/progress/" in url:
+                return json.dumps({"status": "ready"})
+            if "/snapshot/" in url:
+                return json.dumps(
+                    [
+                        {
+                            "post_id": "bd-55",
+                            "Content": "Male Tutor | Class 11 | Sub: ICT | 5k",
+                            "Date posted": "2026-12-27T18:00:00.000Z",
+                            "input": {"url": "https://www.facebook.com/groups/376879653900412/"},
+                        }
+                    ]
+                )
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with mock.patch.object(monitor, "_brightdata_request", side_effect=fake_req):
+            rows = monitor.fetch_brightdata_posts(
+                [{"url": "https://www.facebook.com/groups/376879653900412/"}],
+                15,
+                "bd-token",
+                start_date="2026-12-27T15:45:00.000Z",
+            )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(monitor.extract_post_text(rows[0]), "Male Tutor | Class 11 | Sub: ICT | 5k")
+        self.assertEqual(monitor.extract_published_at(rows[0]), "2026-12-27T18:00:00.000Z")
+        trigger_payload = calls[0][1]
+        self.assertEqual(
+            trigger_payload,
+            [
+                {
+                    "url": "https://www.facebook.com/groups/376879653900412/",
+                    "num_of_posts": 15,
+                    "start_date": "2026-12-27T15:45:00.000Z",
+                }
+            ],
+        )
+
     def test_default_public_groups_exported_in_feed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -479,7 +524,7 @@ class FilterTests(unittest.TestCase):
                 payload = json.loads(docs_feed.read_text(encoding="utf-8"))
                 default_public = payload.get("defaultPublicGroups", [])
                 self.assertEqual(len(default_public), 8)
-                self.assertEqual(CONFIG.get("max_posts_per_group"), 5)
+                self.assertEqual(CONFIG.get("max_posts_per_group"), 15)
                 for item in default_public:
                     self.assertTrue(item.get("name"))
                     self.assertTrue(
