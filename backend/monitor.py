@@ -258,6 +258,17 @@ def parse_json_or_ndjson(raw_text: str) -> list[dict[str, Any]]:
     return cleaned
 
 
+def _read_http_error_detail(exc: urllib.error.HTTPError) -> str:
+    try:
+        raw = exc.read()
+        if not raw:
+            return ""
+        text = re.sub(r"\s+", " ", raw.decode("utf-8", errors="replace")).strip()
+        return text[:260]
+    except Exception:
+        return ""
+
+
 def _brightdata_request(url: str, token: str, payload: Any | None = None, timeout: int = 60) -> str:
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     headers = {
@@ -676,7 +687,7 @@ def run_monitor(dry_run: bool = False) -> int:
     run_started_dt = datetime.now(timezone.utc)
     cutoff_dt = compute_since_cutoff(last_run_iso, now_dt=run_started_dt)
     cutoff_apify = cutoff_dt.strftime("%Y-%m-%dT%H:%M:%S")
-    cutoff_brightdata = cutoff_dt.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    cutoff_brightdata = cutoff_dt.strftime("%m-%d-%Y")
     provider_used = ""
     providers_used: list[str] = []
     provider_errors: list[str] = []
@@ -761,6 +772,7 @@ def run_monitor(dry_run: bool = False) -> int:
                         print(f"[info] Provider '{provider}' returned {len(batch_posts)} post(s).")
                         break
                     except urllib.error.HTTPError as exc:
+                        detail = _read_http_error_detail(exc)
                         if exc.code == 402:
                             msg = (
                                 f"{provider}: HTTP 402 Payment Required — free credit exhausted "
@@ -772,7 +784,8 @@ def run_monitor(dry_run: bool = False) -> int:
                                 f"(failing over if another provider is available)."
                             )
                         else:
-                            msg = f"{provider}: HTTP Error {exc.code}: {exc.reason}"
+                            suffix = f" ({detail})" if detail else ""
+                            msg = f"{provider}: HTTP Error {exc.code}: {exc.reason}{suffix}"
                         print(f"[warn] {msg}")
                         provider_errors.append(msg)
                     except (urllib.error.URLError, json.JSONDecodeError, TimeoutError, RuntimeError, OSError) as exc:
@@ -803,6 +816,8 @@ def run_monitor(dry_run: bool = False) -> int:
                             got_any_for_provider = True
                         except urllib.error.HTTPError as exc:
                             grp_label = extract_group_slug(grp.get("url", "")) or grp.get("name", "group")
+                            detail = _read_http_error_detail(exc)
+                            suffix = f" ({detail})" if detail else ""
                             if exc.code == 402:
                                 msg = (
                                     f"{provider} ({grp_label}): HTTP 402 Payment Required — free credit exhausted "
@@ -815,11 +830,11 @@ def run_monitor(dry_run: bool = False) -> int:
                                 )
                             elif exc.code in (401, 403):
                                 msg = (
-                                    f"{provider} ({grp_label}): HTTP {exc.code} {exc.reason} — auth/access rejected "
+                                    f"{provider} ({grp_label}): HTTP {exc.code} {exc.reason}{suffix} — auth/access rejected "
                                     f"(passing remaining {len(remaining_groups) - idx} group(s) to next provider)."
                                 )
                             else:
-                                msg = f"{provider} ({grp_label}): HTTP Error {exc.code}: {exc.reason}"
+                                msg = f"{provider} ({grp_label}): HTTP Error {exc.code}: {exc.reason}{suffix}"
                             print(f"[warn] {msg}")
                             provider_errors.append(msg)
                             if exc.code in (401, 402, 403, 429):

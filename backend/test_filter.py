@@ -509,7 +509,7 @@ class FilterTests(unittest.TestCase):
                 [{"url": "https://www.facebook.com/groups/376879653900412/"}],
                 15,
                 "bd-token",
-                start_date="2026-12-27T15:45:00.000Z",
+                start_date="12-27-2026",
             )
         self.assertEqual(len(rows), 1)
         self.assertEqual(monitor.extract_post_text(rows[0]), "Male Tutor | Class 11 | Sub: ICT | 5k")
@@ -521,7 +521,7 @@ class FilterTests(unittest.TestCase):
                 {
                     "url": "https://www.facebook.com/groups/376879653900412/",
                     "num_of_posts": 15,
-                    "start_date": "2026-12-27T15:45:00.000Z",
+                    "start_date": "12-27-2026",
                 }
             ],
         )
